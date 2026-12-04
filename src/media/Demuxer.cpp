@@ -518,10 +518,10 @@ void Demuxer::performSeek() {
     m_eof = false;
     
     // Clear queues to drop packets from the old position
-    m_videoQueue.clear([](AVPacket*& pkt) { av_packet_free(&pkt); });
-    m_audioQueue.clear([](AVPacket*& pkt) { av_packet_free(&pkt); });
+    m_videoQueue.clear(naikavFreePacket);
+    m_audioQueue.clear(naikavFreePacket);
     if (m_subtitleQueue) {
-        m_subtitleQueue->clear([](AVPacket*& pkt) { av_packet_free(&pkt); });
+        m_subtitleQueue->clear(naikavFreePacket);
     }
     
     int64_t targetTs;
@@ -616,7 +616,7 @@ void Demuxer::threadLoop() {
                 // timeout, drop the oldest queued packet and keep reading
                 // instead, so the pipeline can never get permanently stuck.
                 if (!m_videoQueue.push_wait_or_drop(packet, kQueuePushTimeout,
-                                                     [](AVPacket*& p) { av_packet_free(&p); })) {
+                                                     naikavFreePacket)) {
                     av_packet_free(&packet);
                 }
             } else if (currentAudioIdx >= 0 && packet->stream_index == currentAudioIdx) {
@@ -638,7 +638,7 @@ void Demuxer::threadLoop() {
                 } else if (cmode != SeekCatchupMode::NONE) {
                     // Active video catch-up scan: audio consumer is paused, drop oldest
                     // so the demuxer does not block video keyframe scanning.
-                    pushed = m_audioQueue.push_drop_oldest(packet, [](AVPacket*& p) { av_packet_free(&p); });
+                    pushed = m_audioQueue.push_drop_oldest(packet, naikavFreePacket);
                 } else if (m_videoStreamIdx < 0) {
                     // Audio-only media: apply full queue backpressure. When paused or queue
                     // is full, wait for the audio consumer without dropping packets.
@@ -646,7 +646,7 @@ void Demuxer::threadLoop() {
                 } else {
                     // Video with audio in normal playback or pause: bounded-wait backstop.
                     pushed = m_audioQueue.push_wait_or_drop(packet, kQueuePushTimeout,
-                                                             [](AVPacket*& p) { av_packet_free(&p); });
+                                                             naikavFreePacket);
                 }
 
                 if (!pushed) {
@@ -654,7 +654,7 @@ void Demuxer::threadLoop() {
                 }
             } else if (m_subtitleQueue && currentSubIdx >= 0 && packet->stream_index == currentSubIdx) {
                 if (!m_subtitleQueue->push_wait_or_drop(packet, kQueuePushTimeout,
-                                                        [](AVPacket*& p) { av_packet_free(&p); })) {
+                                                        naikavFreePacket)) {
                     av_packet_free(&packet);
                 }
             } else {

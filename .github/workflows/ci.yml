@@ -81,9 +81,9 @@ jobs:
 
       - name: Capture and Filter Coverage
         run: |
-          lcov --directory build-linux --capture --output-file coverage.info --ignore-errors negative,unused,gcov
-          lcov --remove coverage.info '/usr/*' '*/thirdparty/*' '*/tests/*' --output-file coverage.info --ignore-errors negative,unused,gcov
-          lcov --list coverage.info --ignore-errors negative,unused,gcov
+          lcov --directory build-linux --capture --output-file coverage.info --ignore-errors negative,unused,gcov,inconsistent,inconsistent
+          lcov --remove coverage.info '/usr/*' '*/thirdparty/*' '*/tests/*' --output-file coverage.info --ignore-errors negative,unused,gcov,inconsistent,inconsistent
+          lcov --list coverage.info --ignore-errors negative,unused,gcov,inconsistent,inconsistent
 
       - name: Upload Coverage to Codecov
         uses: codecov/codecov-action@0fb7174895f61a3b6b78fc075e0cd60383518dac # v5.5.5
