@@ -73,6 +73,7 @@ private:
     std::atomic<bool> m_seekRequested;
     std::atomic<double> m_seekTargetTime;
     std::mutex m_seekMutex;
+    mutable std::mutex m_audioStreamMutex;
     std::atomic<bool> m_eof;
 
     // Seek catch-up coordination: while active, audio packets from before
@@ -159,7 +160,10 @@ public:
     const std::vector<naikav::subtitle::SubtitleTrackInfo>& getSubtitleTracks() const { return m_subtitleTracks; }
 
     AVCodecParameters* getVideoCodecParams() const { return m_videoCodecParams; }
-    AVCodecParameters* getAudioCodecParams() const { return m_audioCodecParams; }
+    AVCodecParameters* getAudioCodecParams() const {
+        std::lock_guard<std::mutex> lock(m_audioStreamMutex);
+        return m_audioCodecParams;
+    }
     AVCodecParameters* getAudioCodecParams(int streamIdx) const;
     AVRational getAudioTimeBase(int streamIdx) const;
     int64_t getAudioStartTime(int streamIdx) const;
@@ -182,9 +186,15 @@ public:
     // expose. Probed once at open(); see probeHdrMetadata().
     float getProbedMasteringPeakNits() const { return m_probedMasteringNits; }
     float getProbedContentLightNits() const { return m_probedContentLightNits; }
-    AVRational getAudioTimeBase() const { return m_audioTimeBase; }
+    AVRational getAudioTimeBase() const {
+        std::lock_guard<std::mutex> lock(m_audioStreamMutex);
+        return m_audioTimeBase;
+    }
     int64_t getVideoStartTime() const { return m_videoStartTime; }
-    int64_t getAudioStartTime() const { return m_audioStartTime; }
+    int64_t getAudioStartTime() const {
+        std::lock_guard<std::mutex> lock(m_audioStreamMutex);
+        return m_audioStartTime;
+    }
     double getDuration() const { return m_duration; }
     bool isEOF() const { return m_eof.load(); }
     bool isSeekRequested() const { return m_seekRequested.load(); }

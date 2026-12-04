@@ -369,6 +369,7 @@ bool Demuxer::open() {
 
 bool Demuxer::selectAudioStream(int streamIdx) {
     if (streamIdx < 0) {
+        std::lock_guard<std::mutex> lock(m_audioStreamMutex);
         m_audioStreamIdx.store(-1);
         m_audioCodecParams = nullptr;
         m_audioTimeBase = AVRational{0, 1};
@@ -378,13 +379,17 @@ bool Demuxer::selectAudioStream(int streamIdx) {
     if (!m_formatCtx || streamIdx >= static_cast<int>(m_formatCtx->nb_streams)) {
         return false;
     }
-    if (m_formatCtx->streams[streamIdx]->codecpar->codec_type != AVMEDIA_TYPE_AUDIO) {
+    const AVStream* stream = m_formatCtx->streams[streamIdx];
+    if (stream->codecpar->codec_type != AVMEDIA_TYPE_AUDIO) {
         return false;
     }
+    const AVRational tb = stream->time_base;
+    const int64_t startTime = av_rescale_q(m_startTimeUs, AV_TIME_BASE_Q, tb);
+    std::lock_guard<std::mutex> lock(m_audioStreamMutex);
     m_audioStreamIdx.store(streamIdx);
-    m_audioCodecParams = m_formatCtx->streams[streamIdx]->codecpar;
-    m_audioTimeBase = m_formatCtx->streams[streamIdx]->time_base;
-    m_audioStartTime = av_rescale_q(m_startTimeUs, AV_TIME_BASE_Q, m_audioTimeBase);
+    m_audioCodecParams = stream->codecpar;
+    m_audioTimeBase = tb;
+    m_audioStartTime = startTime;
     return true;
 }
 
@@ -451,7 +456,17 @@ double Demuxer::packetTimeSeconds(const AVPacket* pkt, int streamIdx) const {
     if (streamIdx == m_videoStreamIdx) {
         return (ts - m_videoStartTime) * av_q2d(m_videoTimeBase);
     }
-    return (ts - m_audioStartTime) * av_q2d(m_audioTimeBase);
+    AVRational audioTimeBase;
+    int64_t audioStartTime;
+    {
+        std::lock_guard<std::mutex> lock(m_audioStreamMutex);
+        audioTimeBase = m_audioTimeBase;
+        audioStartTime = m_audioStartTime;
+    }
+    if (audioTimeBase.num <= 0 || audioTimeBase.den <= 0) {
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+    return (ts - audioStartTime) * av_q2d(audioTimeBase);
 }
 
 // Establishes the one origin every stream's timestamps are measured from.
@@ -482,6 +497,7 @@ void Demuxer::computeStartTimes() {
     if (m_videoStreamIdx >= 0) {
         m_videoStartTime = av_rescale_q(m_startTimeUs, AV_TIME_BASE_Q, m_videoTimeBase);
     }
+    std::lock_guard<std::mutex> lock(m_audioStreamMutex);
     if (m_audioStreamIdx.load() >= 0) {
         m_audioStartTime = av_rescale_q(m_startTimeUs, AV_TIME_BASE_Q, m_audioTimeBase);
     }
@@ -528,7 +544,15 @@ void Demuxer::performSeek() {
     int streamIdx = -1;
     
     // Convert target time to the timebase of the selected stream for seeking
-    int audioIdx = m_audioStreamIdx.load();
+    int audioIdx = -1;
+    AVRational audioTimeBase{0, 1};
+    int64_t audioStartTime = 0;
+    {
+        std::lock_guard<std::mutex> audioLock(m_audioStreamMutex);
+        audioIdx = m_audioStreamIdx.load();
+        audioTimeBase = m_audioTimeBase;
+        audioStartTime = m_audioStartTime;
+    }
     if (m_videoStreamIdx >= 0) {
         streamIdx = m_videoStreamIdx;
         // In FFmpeg, stream-specific seek requires the timestamp in stream timebase units
@@ -538,10 +562,10 @@ void Demuxer::performSeek() {
         // file whose streams do not begin at zero lands T - start instead.
         targetTs = static_cast<int64_t>(targetTime / av_q2d(m_videoTimeBase)) +
                    m_videoStartTime;
-    } else if (audioIdx >= 0) {
+    } else if (audioIdx >= 0 && audioTimeBase.num > 0 && audioTimeBase.den > 0) {
         streamIdx = audioIdx;
-        targetTs = static_cast<int64_t>(targetTime / av_q2d(m_audioTimeBase)) +
-                   m_audioStartTime;
+        targetTs = static_cast<int64_t>(targetTime / av_q2d(audioTimeBase)) +
+                   audioStartTime;
     } else {
         targetTs = static_cast<int64_t>(targetTime * AV_TIME_BASE) + m_startTimeUs;
     }
