@@ -9499,12 +9499,12 @@ int main(int argc, char *argv[]) {
           // cppcheck-suppress knownConditionTrueFalse
           test_assert(outputBytesPerSampleFor(AudioOutputBitDepth::BIT_16) == 2,
                       "outputBytesPerSampleFor: BIT_16 is 2 bytes/sample");
-          // cppcheck-suppress knownConditionTrueFalse
           test_assert(
+              // cppcheck-suppress knownConditionTrueFalse
               outputBytesPerSampleFor(AudioOutputBitDepth::BIT_32_INT) == 4,
               "outputBytesPerSampleFor: BIT_32_INT is 4 bytes/sample");
-          // cppcheck-suppress knownConditionTrueFalse
           test_assert(
+              // cppcheck-suppress knownConditionTrueFalse
               outputBytesPerSampleFor(AudioOutputBitDepth::BIT_32_FLOAT) == 4,
               "outputBytesPerSampleFor: BIT_32_FLOAT is 4 bytes/sample");
 
@@ -11115,13 +11115,9 @@ int main(int argc, char *argv[]) {
               std::this_thread::sleep_for(std::chrono::milliseconds(15));
             }
             auto mags = pc.getSpectrumMagnitudesDb();
-            bool hasEnergy = false;
-            for (float m : mags) {
-              if (m > naikav::dsp::SpectrumAnalyzer::kFloorDb + 1.0f) {
-                hasEnergy = true;
-                break;
-              }
-            }
+            bool hasEnergy = std::any_of(mags.begin(), mags.end(), [](float m) {
+              return m > naikav::dsp::SpectrumAnalyzer::kFloorDb + 1.0f;
+            });
             test_assert(hasEnergy,
                         "Audit BUG-03: audio-only playback produces non-floor "
                         "spectrum visualizer data by default");
@@ -11170,7 +11166,7 @@ int main(int argc, char *argv[]) {
           if (!std::filesystem::exists(audioAsset))
             audioAsset = "../../assets/test_audio.mp3";
           if (std::filesystem::exists(audioAsset)) {
-            Demuxer *prevExtDemuxer = pc.m_externalAudioDemuxer.get();
+            const Demuxer *prevExtDemuxer = pc.m_externalAudioDemuxer.get();
             test_assert(
                 pc.loadExternalAudio(audioAsset),
                 "Audit BUG-04: replacing active external track succeeds");
