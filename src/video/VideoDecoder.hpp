@@ -406,10 +406,24 @@ private:
     // adjustment applied to it, by either path. Same racy-but-benign
     // read from the HUD as m_lastFrameToneMapped below.
     bool m_lastFrameColorAdjusted = false;
-    // Whether the most recently converted frame went through the tone
+    // Track whether the most recently converted frame went through the tone
     // mapper. Read by getColorInfo(), which the UI thread calls under the
     // same mutex that guards convertFrame(), so a plain bool is enough.
     bool m_lastFrameToneMapped = false;
+    // Per-frame color & HDR side-data metadata captured before convertFrame()
+    // calls av_frame_unref(m_decodedFrame), so getColorInfo() stays accurate
+    // after frame conversion clears m_decodedFrame.
+    bool m_hasLastFrameColorInfo = false;
+    AVColorSpace m_lastFrameColorspace = AVCOL_SPC_UNSPECIFIED;
+    AVColorPrimaries m_lastFrameColorPrimaries = AVCOL_PRI_UNSPECIFIED;
+    AVColorTransferCharacteristic m_lastFrameColorTrc = AVCOL_TRC_UNSPECIFIED;
+    AVColorRange m_lastFrameColorRange = AVCOL_RANGE_UNSPECIFIED;
+    AVPixelFormat m_lastFramePixelFormat = AV_PIX_FMT_NONE;
+    bool m_lastFrameHasMasteringMetadata = false;
+    bool m_lastFrameHasHdrPlus = false;
+    bool m_lastFrameHasDovi = false;
+    void captureFrameColorMetadata(const AVFrame* frame);
+    void resetLastFrameColorInfo();
     // Smoothed HDR10+/Dolby Vision peak, and the value the last converted
     // frame actually used (0 = the frame was mapped from static
     // metadata). Both touched only on the decode thread; the HUD reads

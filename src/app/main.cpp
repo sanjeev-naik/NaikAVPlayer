@@ -548,7 +548,8 @@ int main(int argc, char *argv[]) {
           if (controller.getState() == PlayerState::PLAYING) {
             controller.pause();
           } else if (controller.getState() == PlayerState::PAUSED ||
-                     controller.getState() == PlayerState::OPENED) {
+                     controller.getState() == PlayerState::OPENED ||
+                     controller.getState() == PlayerState::ENDED) {
             controller.play();
           }
           break;

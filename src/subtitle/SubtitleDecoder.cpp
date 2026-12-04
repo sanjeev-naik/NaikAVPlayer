@@ -321,7 +321,7 @@ bool SubtitleDecoder::loadExternalFile(const std::string& filepath) {
                     if (st == AV_NOPTS_VALUE) st = 0;
 
                     AVPacket* pkt = av_packet_alloc();
-                    while (av_read_frame(fmtCtx, pkt) >= 0) {
+                    while (pkt && av_read_frame(fmtCtx, pkt) >= 0) {
                         if (pkt->stream_index == streamIdx) {
                             AVSubtitle sub;
                             std::memset(&sub, 0, sizeof(sub));
@@ -379,11 +379,15 @@ bool SubtitleDecoder::loadExternalFile(const std::string& filepath) {
                         av_packet_unref(pkt);
                     }
                     av_packet_free(&pkt);
-                    avcodec_free_context(&codecCtx);
                     loadedViaFfmpeg = !m_events.empty();
+                }
+                if (codecCtx) {
+                    avcodec_free_context(&codecCtx);
                 }
             }
         }
+    }
+    if (ret >= 0 && fmtCtx) {
         avformat_close_input(&fmtCtx);
     }
 

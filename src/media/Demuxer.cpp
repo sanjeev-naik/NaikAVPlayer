@@ -222,7 +222,7 @@ bool Demuxer::open() {
 
     for (unsigned int i = 0; i < m_formatCtx->nb_streams; i++) {
         AVCodecParameters* codecParams = m_formatCtx->streams[i]->codecpar;
-        if (codecParams->codec_type == AVMEDIA_TYPE_VIDEO &&
+        if (!m_audioOnly && codecParams->codec_type == AVMEDIA_TYPE_VIDEO &&
             !(m_formatCtx->streams[i]->disposition & (AV_DISPOSITION_ATTACHED_PIC | AV_DISPOSITION_TIMED_THUMBNAILS)) &&
             m_videoStreamIdx < 0) {
             m_videoStreamIdx = i;
@@ -606,7 +606,7 @@ void Demuxer::threadLoop() {
             int currentAudioIdx = m_audioStreamIdx.load();
             int currentSubIdx = m_subtitleStreamIdx.load();
 
-            if (packet->stream_index == m_videoStreamIdx) {
+            if (!m_audioOnly && packet->stream_index == m_videoStreamIdx) {
                 // Bounded wait, not an unconditional block: this is the only
                 // thread that reads either stream, so if the video decode
                 // thread were ever wedged (a hung hardware decoder, a bug
@@ -620,11 +620,11 @@ void Demuxer::threadLoop() {
                     av_packet_free(&packet);
                 }
             } else if (currentAudioIdx >= 0 && packet->stream_index == currentAudioIdx) {
-                // During catch-up the audio device is paused: audio from
-                // before the seek target is useless and would only clog the
-                // queue, so drop it here.
-                bool drop = false;
-                if (cmode != SeekCatchupMode::NONE) {
+                // During catch-up (or while muted/inactive as an external
+                // source) drop unneeded packets instead of blocking or clogging
+                // the shared audio queue.
+                bool drop = m_audioMuted.load(std::memory_order_relaxed);
+                if (!drop && cmode != SeekCatchupMode::NONE) {
                     double ptsSec = packetTimeSeconds(packet, currentAudioIdx);
                     if (!std::isnan(ptsSec) &&
                         ptsSec < m_catchupTarget.load() - 0.1) {
@@ -635,14 +635,14 @@ void Demuxer::threadLoop() {
                 bool pushed = false;
                 if (drop) {
                     pushed = false;
-                } else if (m_videoStreamIdx < 0) {
-                    // Audio-only media: apply full queue backpressure. When paused or queue
-                    // is full, wait for the audio consumer without dropping packets.
-                    pushed = m_audioQueue.push(packet);
                 } else if (cmode != SeekCatchupMode::NONE) {
                     // Active video catch-up scan: audio consumer is paused, drop oldest
                     // so the demuxer does not block video keyframe scanning.
                     pushed = m_audioQueue.push_drop_oldest(packet, [](AVPacket*& p) { av_packet_free(&p); });
+                } else if (m_videoStreamIdx < 0) {
+                    // Audio-only media: apply full queue backpressure. When paused or queue
+                    // is full, wait for the audio consumer without dropping packets.
+                    pushed = m_audioQueue.push(packet);
                 } else {
                     // Video with audio in normal playback or pause: bounded-wait backstop.
                     pushed = m_audioQueue.push_wait_or_drop(packet, kQueuePushTimeout,

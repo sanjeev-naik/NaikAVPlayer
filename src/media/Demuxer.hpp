@@ -96,7 +96,9 @@ private:
     // Set once the AudioDecoder exists (see attachAudioPausedFlag). Lets the
     // read loop tell whether the audio packet queue currently has a consumer
     // draining it, so it never blocks pushing to a queue nothing is popping.
-    std::atomic<bool>* m_audioPausedFlag = nullptr;
+    std::atomic<std::atomic<bool>*> m_audioPausedFlag{nullptr};
+    bool m_audioOnly = false;
+    std::atomic<bool> m_audioMuted{false};
 
     void threadLoop();
     void performSeek();
@@ -129,10 +131,13 @@ public:
     // Enter/leave seek catch-up mode (see SeekCatchupMode)
     void setCatchup(SeekCatchupMode mode, double targetSeconds);
 
+    void setAudioOnly(bool audioOnly) { m_audioOnly = audioOnly; }
+    void setAudioMuted(bool muted) { m_audioMuted.store(muted, std::memory_order_relaxed); }
+
     // Give the demuxer a live view of AudioDecoder's paused flag. Must be
     // called before start(), since the read loop is not synchronized with
     // this pointer assignment.
-    void attachAudioPausedFlag(std::atomic<bool>* flag) { m_audioPausedFlag = flag; }
+    void attachAudioPausedFlag(std::atomic<bool>* flag) { m_audioPausedFlag.store(flag, std::memory_order_relaxed); }
 
     // Attach subtitle packet queue for embedded subtitle demuxing
     void attachSubtitleQueue(ThreadSafeQueue<AVPacket*>* queue) { m_subtitleQueue = queue; }
