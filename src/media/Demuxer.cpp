@@ -222,7 +222,7 @@ bool Demuxer::open() {
 
     for (unsigned int i = 0; i < m_formatCtx->nb_streams; i++) {
         AVCodecParameters* codecParams = m_formatCtx->streams[i]->codecpar;
-        if (codecParams->codec_type == AVMEDIA_TYPE_VIDEO &&
+        if (!m_audioOnly && codecParams->codec_type == AVMEDIA_TYPE_VIDEO &&
             !(m_formatCtx->streams[i]->disposition & (AV_DISPOSITION_ATTACHED_PIC | AV_DISPOSITION_TIMED_THUMBNAILS)) &&
             m_videoStreamIdx < 0) {
             m_videoStreamIdx = i;
@@ -369,6 +369,7 @@ bool Demuxer::open() {
 
 bool Demuxer::selectAudioStream(int streamIdx) {
     if (streamIdx < 0) {
+        std::lock_guard<std::mutex> lock(m_audioStreamMutex);
         m_audioStreamIdx.store(-1);
         m_audioCodecParams = nullptr;
         m_audioTimeBase = AVRational{0, 1};
@@ -378,13 +379,17 @@ bool Demuxer::selectAudioStream(int streamIdx) {
     if (!m_formatCtx || streamIdx >= static_cast<int>(m_formatCtx->nb_streams)) {
         return false;
     }
-    if (m_formatCtx->streams[streamIdx]->codecpar->codec_type != AVMEDIA_TYPE_AUDIO) {
+    const AVStream* stream = m_formatCtx->streams[streamIdx];
+    if (stream->codecpar->codec_type != AVMEDIA_TYPE_AUDIO) {
         return false;
     }
+    const AVRational tb = stream->time_base;
+    const int64_t startTime = av_rescale_q(m_startTimeUs, AV_TIME_BASE_Q, tb);
+    std::lock_guard<std::mutex> lock(m_audioStreamMutex);
     m_audioStreamIdx.store(streamIdx);
-    m_audioCodecParams = m_formatCtx->streams[streamIdx]->codecpar;
-    m_audioTimeBase = m_formatCtx->streams[streamIdx]->time_base;
-    m_audioStartTime = av_rescale_q(m_startTimeUs, AV_TIME_BASE_Q, m_audioTimeBase);
+    m_audioCodecParams = stream->codecpar;
+    m_audioTimeBase = tb;
+    m_audioStartTime = startTime;
     return true;
 }
 
@@ -451,7 +456,17 @@ double Demuxer::packetTimeSeconds(const AVPacket* pkt, int streamIdx) const {
     if (streamIdx == m_videoStreamIdx) {
         return (ts - m_videoStartTime) * av_q2d(m_videoTimeBase);
     }
-    return (ts - m_audioStartTime) * av_q2d(m_audioTimeBase);
+    AVRational audioTimeBase;
+    int64_t audioStartTime;
+    {
+        std::lock_guard<std::mutex> lock(m_audioStreamMutex);
+        audioTimeBase = m_audioTimeBase;
+        audioStartTime = m_audioStartTime;
+    }
+    if (audioTimeBase.num <= 0 || audioTimeBase.den <= 0) {
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+    return (ts - audioStartTime) * av_q2d(audioTimeBase);
 }
 
 // Establishes the one origin every stream's timestamps are measured from.
@@ -482,6 +497,7 @@ void Demuxer::computeStartTimes() {
     if (m_videoStreamIdx >= 0) {
         m_videoStartTime = av_rescale_q(m_startTimeUs, AV_TIME_BASE_Q, m_videoTimeBase);
     }
+    std::lock_guard<std::mutex> lock(m_audioStreamMutex);
     if (m_audioStreamIdx.load() >= 0) {
         m_audioStartTime = av_rescale_q(m_startTimeUs, AV_TIME_BASE_Q, m_audioTimeBase);
     }
@@ -518,17 +534,25 @@ void Demuxer::performSeek() {
     m_eof = false;
     
     // Clear queues to drop packets from the old position
-    m_videoQueue.clear([](AVPacket*& pkt) { av_packet_free(&pkt); });
-    m_audioQueue.clear([](AVPacket*& pkt) { av_packet_free(&pkt); });
+    m_videoQueue.clear(naikavFreePacket);
+    m_audioQueue.clear(naikavFreePacket);
     if (m_subtitleQueue) {
-        m_subtitleQueue->clear([](AVPacket*& pkt) { av_packet_free(&pkt); });
+        m_subtitleQueue->clear(naikavFreePacket);
     }
     
     int64_t targetTs;
     int streamIdx = -1;
     
     // Convert target time to the timebase of the selected stream for seeking
-    int audioIdx = m_audioStreamIdx.load();
+    int audioIdx = -1;
+    AVRational audioTimeBase{0, 1};
+    int64_t audioStartTime = 0;
+    {
+        std::lock_guard<std::mutex> audioLock(m_audioStreamMutex);
+        audioIdx = m_audioStreamIdx.load();
+        audioTimeBase = m_audioTimeBase;
+        audioStartTime = m_audioStartTime;
+    }
     if (m_videoStreamIdx >= 0) {
         streamIdx = m_videoStreamIdx;
         // In FFmpeg, stream-specific seek requires the timestamp in stream timebase units
@@ -538,10 +562,10 @@ void Demuxer::performSeek() {
         // file whose streams do not begin at zero lands T - start instead.
         targetTs = static_cast<int64_t>(targetTime / av_q2d(m_videoTimeBase)) +
                    m_videoStartTime;
-    } else if (audioIdx >= 0) {
+    } else if (audioIdx >= 0 && audioTimeBase.num > 0 && audioTimeBase.den > 0) {
         streamIdx = audioIdx;
-        targetTs = static_cast<int64_t>(targetTime / av_q2d(m_audioTimeBase)) +
-                   m_audioStartTime;
+        targetTs = static_cast<int64_t>(targetTime / av_q2d(audioTimeBase)) +
+                   audioStartTime;
     } else {
         targetTs = static_cast<int64_t>(targetTime * AV_TIME_BASE) + m_startTimeUs;
     }
@@ -606,7 +630,7 @@ void Demuxer::threadLoop() {
             int currentAudioIdx = m_audioStreamIdx.load();
             int currentSubIdx = m_subtitleStreamIdx.load();
 
-            if (packet->stream_index == m_videoStreamIdx) {
+            if (!m_audioOnly && packet->stream_index == m_videoStreamIdx) {
                 // Bounded wait, not an unconditional block: this is the only
                 // thread that reads either stream, so if the video decode
                 // thread were ever wedged (a hung hardware decoder, a bug
@@ -616,15 +640,15 @@ void Demuxer::threadLoop() {
                 // timeout, drop the oldest queued packet and keep reading
                 // instead, so the pipeline can never get permanently stuck.
                 if (!m_videoQueue.push_wait_or_drop(packet, kQueuePushTimeout,
-                                                     [](AVPacket*& p) { av_packet_free(&p); })) {
+                                                     naikavFreePacket)) {
                     av_packet_free(&packet);
                 }
             } else if (currentAudioIdx >= 0 && packet->stream_index == currentAudioIdx) {
-                // During catch-up the audio device is paused: audio from
-                // before the seek target is useless and would only clog the
-                // queue, so drop it here.
-                bool drop = false;
-                if (cmode != SeekCatchupMode::NONE) {
+                // During catch-up (or while muted/inactive as an external
+                // source) drop unneeded packets instead of blocking or clogging
+                // the shared audio queue.
+                bool drop = m_audioMuted.load(std::memory_order_relaxed);
+                if (!drop && cmode != SeekCatchupMode::NONE) {
                     double ptsSec = packetTimeSeconds(packet, currentAudioIdx);
                     if (!std::isnan(ptsSec) &&
                         ptsSec < m_catchupTarget.load() - 0.1) {
@@ -635,18 +659,18 @@ void Demuxer::threadLoop() {
                 bool pushed = false;
                 if (drop) {
                     pushed = false;
+                } else if (cmode != SeekCatchupMode::NONE) {
+                    // Active video catch-up scan: audio consumer is paused, drop oldest
+                    // so the demuxer does not block video keyframe scanning.
+                    pushed = m_audioQueue.push_drop_oldest(packet, naikavFreePacket);
                 } else if (m_videoStreamIdx < 0) {
                     // Audio-only media: apply full queue backpressure. When paused or queue
                     // is full, wait for the audio consumer without dropping packets.
                     pushed = m_audioQueue.push(packet);
-                } else if (cmode != SeekCatchupMode::NONE) {
-                    // Active video catch-up scan: audio consumer is paused, drop oldest
-                    // so the demuxer does not block video keyframe scanning.
-                    pushed = m_audioQueue.push_drop_oldest(packet, [](AVPacket*& p) { av_packet_free(&p); });
                 } else {
                     // Video with audio in normal playback or pause: bounded-wait backstop.
                     pushed = m_audioQueue.push_wait_or_drop(packet, kQueuePushTimeout,
-                                                             [](AVPacket*& p) { av_packet_free(&p); });
+                                                             naikavFreePacket);
                 }
 
                 if (!pushed) {
@@ -654,7 +678,7 @@ void Demuxer::threadLoop() {
                 }
             } else if (m_subtitleQueue && currentSubIdx >= 0 && packet->stream_index == currentSubIdx) {
                 if (!m_subtitleQueue->push_wait_or_drop(packet, kQueuePushTimeout,
-                                                        [](AVPacket*& p) { av_packet_free(&p); })) {
+                                                        naikavFreePacket)) {
                     av_packet_free(&packet);
                 }
             } else {

@@ -51,16 +51,36 @@ inline std::string sanitizeSubtitleText(const std::string& input) {
             text = text.substr(pos);
         }
     } else {
+        // FFmpeg's decoded ASS rect format without "Dialogue:":
+        // "ReadOrder,Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text"
+        // Require numeric ReadOrder and Layer tokens plus numeric/empty
+        // margin tokens so plain SRT/VTT prose with >= 8 commas is preserved.
+        const size_t lineEnd = text.find('\n');
+        const size_t scanLimit = (lineEnd == std::string::npos) ? text.size() : lineEnd;
+        size_t fieldStarts[9]{};
+        size_t fieldEnds[8]{};
         int commaCount = 0;
-        size_t pos = 0;
-        while (pos < text.size() && text[pos] != '\n' && commaCount < 8) {
-            if (text[pos] == ',') {
+        fieldStarts[0] = 0;
+        for (size_t i = 0; i < scanLimit && commaCount < 8; ++i) {
+            if (text[i] == ',') {
+                fieldEnds[commaCount] = i;
                 commaCount++;
+                fieldStarts[commaCount] = i + 1;
             }
-            pos++;
         }
-        if (commaCount == 8) {
-            text = text.substr(pos);
+        auto isDigits = [&](size_t s, size_t e, bool allowEmpty) {
+            if (s == e) return allowEmpty;
+            return std::all_of(text.begin() + static_cast<std::ptrdiff_t>(s),
+                               text.begin() + static_cast<std::ptrdiff_t>(e),
+                               [](unsigned char ch) { return std::isdigit(ch) != 0; });
+        };
+        if (commaCount == 8 &&
+            isDigits(fieldStarts[0], fieldEnds[0], false) &&
+            isDigits(fieldStarts[1], fieldEnds[1], false) &&
+            isDigits(fieldStarts[5], fieldEnds[5], true) &&
+            isDigits(fieldStarts[6], fieldEnds[6], true) &&
+            isDigits(fieldStarts[7], fieldEnds[7], true)) {
+            text = text.substr(fieldStarts[8]);
         }
     }
 

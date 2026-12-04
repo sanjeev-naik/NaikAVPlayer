@@ -299,6 +299,7 @@ private:
     // SpectrumAnalyzer.hpp. Disabled by default; a display feature, not
     // an audio effect -- never modifies the signal.
     naikav::dsp::SpectrumAnalyzer m_spectrum;
+    std::atomic<bool> m_visualizerActive{false};
 
     // Final safety backstop, run unconditionally as the very last DSP
     // step (after m_widener), independent of m_dsp's own Limiter and of
@@ -469,6 +470,7 @@ public:
     // (see AudioOutputBitDepth).
     void setOutputBitDepth(AudioOutputBitDepth depth) { m_outputBitDepth = depth; }
     AudioOutputBitDepth getOutputBitDepth() const { return m_outputBitDepth; }
+    int getOutputBytesPerSample() const { return m_outputBytesPerSample; }
 
     // Must be called before init(): selects which playback device to open
     // by name (see m_outputDeviceName above). Empty string = OS default.
@@ -600,6 +602,7 @@ public:
     // SpectrumAnalyzer's own seqlock -- needs no external synchronization.
     std::vector<float> getSpectrumMagnitudesDb() const { return m_spectrum.getMagnitudesDb(); }
     std::vector<float> getWaveformSamples() const { return m_spectrum.getWaveformSamples(); }
+    void setVisualizerActive(bool active) { m_visualizerActive.store(active, std::memory_order_relaxed); }
     static int getSpectrumNumBins() { return naikav::dsp::SpectrumAnalyzer::kNumBins; }
     double getSpectrumBinFrequencyHz(int bin) const { return m_spectrum.binFrequencyHz(bin); }
 };

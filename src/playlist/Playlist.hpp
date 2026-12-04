@@ -236,6 +236,7 @@ private:
 
         // Try up to n steps looking for a valid item, so a list containing
         // isValid=false entries is tolerated instead of infinite-looping.
+        const uint64_t originalId = m_currentId;
         for (size_t attempt = 0; attempt < n; ++attempt) {
             int curPos = currentPositionInOrder();
             int nextPos;
@@ -248,6 +249,7 @@ private:
                 nextPos = curPos + direction;
                 if (nextPos < 0 || nextPos >= static_cast<int>(n)) {
                     if (m_repeatMode == RepeatMode::Off) {
+                        m_currentId = originalId;
                         return std::nullopt;
                     }
                     nextPos = (nextPos < 0) ? static_cast<int>(n) - 1 : 0;
@@ -262,6 +264,7 @@ private:
             }
             // Invalid -- loop again, stepping from this new position.
         }
+        m_currentId = originalId;
         return std::nullopt; // every item invalid
     }
 };

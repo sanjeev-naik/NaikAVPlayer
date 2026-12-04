@@ -71,9 +71,9 @@ sudo pacman -S --needed \
   ccache
 ```
 
-#### Windows (Native MinGW-w64 / MSVC)
+#### Windows (Native MSVC / Ninja / MinGW-w64)
 - **CMake (version 3.16+)**: Build generator.
-- **MinGW-w64 GCC / Clang / MSVC**: C++17 compiler toolchain.
+- **MSVC (Visual Studio 2019/2022) or MinGW-w64 GCC / Clang**: C++17 compiler toolchain (with Ninja optional for single-config MSVC builds).
 - **FFmpeg**: Prebuilt shared libraries are automatically downloaded into `thirdparty/ffmpeg/` during CMake configure.
 - **SDL3, Dear ImGui, nativefiledialog-extended (NFD)**: Automatically fetched and built from source via CMake `FetchContent`.
 
@@ -87,49 +87,89 @@ NaikAVPlayer supports native builds on your local system as well as local cross-
 
 ### Workflow 1: Development Build (`Debug`)
 
-Intended for active daily development, debugging with GDB/LLDB, and running unit tests:
+Intended for active daily development, debugging with GDB/LLDB, and running unit tests (note: single-config generators default `CMAKE_BUILD_TYPE` to `Release` if omitted, so pass `-DCMAKE_BUILD_TYPE=Debug` explicitly):
 
 ```bash
 # 1. Configure for local development (Debug mode)
-cmake -B build-debug -DCMAKE_BUILD_TYPE=Debug
+cmake -B build-debug -DCMAKE_BUILD_TYPE=Debug -DPLATFORM=LINUX
 
 # 2. Build executable & unit test runner
 cmake --build build-debug -j$(nproc)
 
-# 3. Run unit tests
+# 3. Run unit tests (headless SDL drivers optional for CI/SSH)
 ctest --test-dir build-debug --output-on-failure
 ```
 
 *Windows (MinGW):*
 ```powershell
 cmake -B build-debug -G "MinGW Makefiles" -DPLATFORM=WINDOWS -DCMAKE_BUILD_TYPE=Debug
-cmake --build build-debug
+cmake --build build-debug -j
+ctest --test-dir build-debug --output-on-failure
 ```
 
 ---
 
 ### Workflow 2: Production Release Build (`Release`)
 
-Generates optimized release binaries (`-O3`) configured specifically for your host system:
+Generates optimized release binaries (`-O3` / `/O2`) configured specifically for your host system:
 
 ```bash
-# 1. Configure for production release
+# 1. Configure for production release (Release is the default on single-config generators)
 cmake -B build -DCMAKE_BUILD_TYPE=Release -DPLATFORM=LINUX
 
-# 2. Compile release binary
+# 2. Compile release binary & test suite
 cmake --build build -j$(nproc)
+
+# 3. Run unit tests
+ctest --test-dir build --output-on-failure
 ```
 
-*Windows (MSVC Native):*
+*Windows (MSVC Native — Visual Studio 2022 multi-config):*
 ```cmd
 cmake -B build -G "Visual Studio 17 2022" -A x64 -DPLATFORM=WINDOWS
-cmake --build build --config Release
+cmake --build build --config Release --parallel
+ctest --test-dir build -C Release --output-on-failure
 ```
+*(Produces `build\Release\NaikAVPlayer.exe`.)*
+
+*Windows (MSVC + Ninja single-config — from a VS 2022 x64 Developer Command Prompt):*
+```cmd
+cmake -B build -G Ninja -DPLATFORM=WINDOWS -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+ctest --test-dir build --output-on-failure
+```
+*(Produces `build\NaikAVPlayer.exe`. If multiple Windows SDK versions are installed and the newest is incomplete, initialize the prompt with a complete SDK version such as `"E:\vs_studio\VC\Auxiliary\Build\vcvars64.bat" 10.0.22621.0` — see [Section 9](#9-troubleshooting).)*
 
 *Windows (MinGW):*
 ```powershell
 cmake -B build -G "MinGW Makefiles" -DPLATFORM=WINDOWS -DCMAKE_BUILD_TYPE=Release
-cmake --build build
+cmake --build build -j
+ctest --test-dir build --output-on-failure
+```
+
+---
+
+### Workflow 3: Sanitizers & Coverage (Linux)
+
+```bash
+# AddressSanitizer + UndefinedBehaviorSanitizer (Debug)
+cmake -B build-sanitizers -DCMAKE_BUILD_TYPE=Debug -DENABLE_SANITIZERS=ON -DPLATFORM=LINUX
+cmake --build build-sanitizers -j$(nproc)
+ASAN_OPTIONS=detect_leaks=1 LSAN_OPTIONS="suppressions=$PWD/tests/lsan.supp" \
+  SDL_AUDIO_DRIVER=dummy SDL_VIDEODRIVER=offscreen \
+  ctest --test-dir build-sanitizers --output-on-failure
+
+# ThreadSanitizer (Debug; coverage is automatically disabled)
+cmake -B build-tsan -DCMAKE_BUILD_TYPE=Debug -DENABLE_TSAN=ON -DPLATFORM=LINUX
+cmake --build build-tsan -j$(nproc)
+TSAN_OPTIONS="halt_on_error=1 history_size=7 suppressions=$PWD/tests/tsan.supp" \
+  SDL_AUDIO_DRIVER=dummy SDL_VIDEODRIVER=offscreen \
+  ctest --test-dir build-tsan --output-on-failure
+
+# Capture & filter gcov/lcov coverage from a Release build (GCC 15 / lcov 2.x compatible)
+lcov --directory build --capture --output-file coverage.info --ignore-errors negative,unused,gcov,inconsistent,inconsistent
+lcov --remove coverage.info '/usr/*' '*/thirdparty/*' '*/tests/*' --output-file coverage.info --ignore-errors negative,unused,gcov,inconsistent,inconsistent
+lcov --list coverage.info --ignore-errors negative,unused,gcov,inconsistent,inconsistent
 ```
 
 ---
@@ -207,7 +247,7 @@ All are supported across configurations:
 | `-DENABLE_TSAN=ON` | `OFF` | ThreadSanitizer |
 | `-DTREAT_WARNINGS_AS_ERRORS=OFF` | `ON` | Disable `-Werror` |
 | `-DENABLE_COVERAGE=OFF` | `ON` | gcov/lcov coverage instrumentation |
-| `-DNAIKAV_FORCE_BUNDLED_FFMPEG=OFF` | — | Use the system FFmpeg (via `pkg-config`) instead of the downloaded prebuilt archive; required when cross-compiling for ARM64 |
+| `-DNAIKAV_FORCE_BUNDLED_FFMPEG=ON` | `OFF` | Force downloading the bundled BtbN FFmpeg archive even on Linux ARM64 (where system FFmpeg via `pkg-config` is used by default; breaks V4L2 M2M on Raspberry Pi) |
 | `-DPLATFORM=LINUX\|WINDOWS` | autodetected | Target platform selection |
 
 The `RelWithDebInfo` and `MinSizeRel` build types are also supported.
@@ -230,7 +270,12 @@ sudo cmake --build build --target uninstall
 
 ## 3. Running the Player
 
-**Windows (PowerShell):**
+**Windows (PowerShell — MSVC Visual Studio generator):**
+```powershell
+.\build\Release\NaikAVPlayer.exe
+```
+
+**Windows (PowerShell — Ninja or MinGW single-config):**
 ```powershell
 .\build\NaikAVPlayer.exe
 ```
@@ -251,8 +296,9 @@ sudo cmake --build build --target uninstall
 ```
 
 **Viewing console log output (Windows):**
-```bash
-./build/NaikAVPlayer.exe --console "/path/to/video.mp4"
+```powershell
+.\build\Release\NaikAVPlayer.exe --console "C:\path\to\video.mp4"   # MSVC VS generator
+.\build\NaikAVPlayer.exe --console "C:\path\to\video.mp4"           # Ninja / MinGW
 ```
 The Windows build is a GUI-subsystem executable, so it has no console of its
 own and its log output (file open, decode, DSP, playback-state messages) is
@@ -390,7 +436,7 @@ The user interface uses Dear ImGui with frosted translucency overlay, high-DPI f
 
 | Key / Gesture | Action |
 | :--- | :--- |
-| **`Spacebar`** | Toggle Play / Pause |
+| **`Spacebar`** | Toggle Play / Pause (or replay from `ENDED`) |
 | **`F11`** / **`Alt+Enter`** | Toggle Fullscreen Mode |
 | **`Double-Click`** (on video) | Toggle Fullscreen Mode |
 | **`M`** | Toggle Audio Mute / Unmute |
@@ -457,10 +503,10 @@ The single demuxer thread reads both the video and audio packet streams via `av_
 - **`push_drop_oldest(value, dropCleanup)`**: never waits at all — drops the oldest entry immediately if full. Used for audio packets specifically while the audio consumer is known to be idle (paused, or mid seek catch-up), since waiting on a consumer that isn't running serves no purpose.
 
 > [!NOTE]
-> Queue capacities are counted in packets (video 100, subtitle 100) but what matters for the audio queue is the *time* it holds, and that varies by two orders of magnitude between codecs: an AAC packet is ~21 ms while a TrueHD access unit is under 1 ms. So the audio bound is chosen per file in `openFile()`:
+> Queue capacities are counted in packets (video 100, subtitle 100) but what matters for the audio queue is the *time* it holds, and that varies by two orders of magnitude between codecs: an AAC packet is ~23 ms while a TrueHD access unit is under 1 ms. So the audio bound is sized dynamically in `openFile()` (`applyAudioQueueCapacity()` / `audioQueuePacketsForFormat()`):
 >
-> - **2400 packets when the file has video.** 150 was three seconds of AAC but only ~125 ms of TrueHD — not enough to cover the startup preroll, during which the demuxer filled the queue, blocked on it, and stopped delivering *video* packets too, starving the very frame the preroll was waiting for.
-> - **150 packets for audio-only.** Such a file never prerolls, and the larger bound is actively wrong there: the demuxer reads a short file to EOF and reports end-of-stream while playback is still paused at the start.
+> - **150–4000 packets when the file has video.** Requests enough packets to hold 3 seconds (`kAudioQueueSeconds`) of that stream's audio based on `frame_size` and `sample_rate`, clamped to `[150, 4000]`. Ordinary codecs (AAC, Opus) stay on the 150-packet floor, while short-packet codecs (e.g. TrueHD at 40 samples/packet) scale up (3600 packets) so the demuxer can buffer audio through `prerollVideo()` without blocking and starving video packets.
+> - **150 packets (`kAudioQueueMinPackets`) for audio-only.** Such a file never prerolls, and a larger bound is actively wrong there: the demuxer would read a short file to EOF and report end-of-stream while playback is still paused at the start.
 
 This also replaced the previous PTS-based `throttleCatchupReadahead()` mechanism that capped video read-ahead during seek catch-up: the queue's own bounded-wait-then-drop behavior now throttles read-ahead naturally, tracking actual decoder throughput instead of a fixed "1 second past target" heuristic. See [Section 9](#9-troubleshooting) for the hang symptom this fixes, and `tests/tests.cpp` (`T7b`, `T7c`, and the "rapid consecutive seek recovery" integration case) for the regression coverage.
 
@@ -473,14 +519,14 @@ Every decoded audio buffer runs through a fixed, in-place signal chain inside th
 ```text
 decode -> resample (swresample, libsoxr engine, selectable quality) -> DSP chain
   (parametric EQ -> noise gate -> compressor -> multiband compressor
-   -> lookahead limiter -> bass-management crossover)
+   -> bass-management crossover -> lookahead limiter)
   -> loudness normalization (EBU R128 real-time, two-pass-primed, or tag-primed)
   -> 3D surround -> stereo widener -> balance -> spectrum analyzer (read-only tap)
   -> final safety limiter -> TPDF dither -> device-format truncation
   (S16 / S32 / F32) -> device output
 ```
 
-- **DSP chain** (`src/audio/dsp/`): hand-rolled `Biquad`/`ParametricEQ` (RBJ cookbook, 5 bands -- frequency, Q, and gain all independently adjustable per band, not just gain), `NoiseGate` (downward expander below threshold, the mirror of `Compressor`, with its own short detector-smoothing stage so a sustained tone's own zero-crossings don't chatter the gate open/closed), `Compressor` (soft-knee, linked-multichannel detection), `MultibandCompressor` (splits into low/mid/high bands via two Linkwitz-Riley crossovers, each band compressed independently by its own `Compressor`; the bands sum back to a flat *magnitude/energy* response at the default 1:1 ratios -- an allpass identity, not sample-for-sample time-domain identity, since there's a frequency-dependent phase rotation through each crossover point), `Limiter` (a short internal lookahead delay line plus fast attack, so the gain envelope reduces *ahead of* a fast transient instead of only clamping it after the fact, with a hard-ceiling backstop for the remaining rare case), `Crossover` (Linkwitz-Riley 4th-order: always-available LFE-channel lowpass, plus an optional bass-redirect mode that highpasses every other channel and sums exactly what was removed into the LFE channel -- true bass management, not just LFE tone control). Orchestrated by `DspChain`, disabled by default -- every stage is a true no-op (0 dB / 1:1 ratio / 0 dB ceiling) until configured, so wiring it into the pipeline didn't change existing playback behavior on its own.
+- **DSP chain** (`src/audio/dsp/`): hand-rolled `Biquad`/`ParametricEQ` (RBJ cookbook, 5 bands -- frequency, Q, and gain all independently adjustable per band, with 64-bit `double` filter state/accumulation to prevent low-frequency roundoff noise), `NoiseGate` (downward expander below threshold, the mirror of `Compressor`, with its own short detector-smoothing stage so a sustained tone's own zero-crossings don't chatter the gate open/closed), `Compressor` (soft-knee, linked-multichannel detection), `MultibandCompressor` (splits into low/mid/high bands via two Linkwitz-Riley crossovers, each band compressed independently by its own `Compressor`; the bands sum back to a flat *magnitude/energy* response at the default 1:1 ratios -- an allpass identity, not sample-for-sample time-domain identity, since there's a frequency-dependent phase rotation through each crossover point), `Crossover` (Linkwitz-Riley 4th-order: always-available LFE-channel lowpass, plus an optional bass-redirect mode that highpasses every other channel and sums exactly what was removed into the LFE channel -- true bass management, not just LFE tone control), and `Limiter` (a short internal lookahead delay line plus fast attack, running *after* the crossover and outside the master bypass crossfade so summed bass-redirect peaks are bounded and lookahead latency stays constant across bypass toggles, with a hard-ceiling backstop for the remaining rare case). Orchestrated by `DspChain`, disabled by default -- every stage is a true no-op (0 dB / 1:1 ratio / 0 dB ceiling) until configured, so wiring it into the pipeline didn't change existing playback behavior on its own.
 - **Loudness normalization** (`src/audio/dsp/LoudnessMeter.hpp` / `LoudnessNormalizer.hpp` / `LoudnessPrescan.hpp` / `ReplayGainTags.hpp`): wraps a minimal `libavfilter` graph (`abuffer -> ebur128 -> abuffersink`) for real-time momentary/integrated LUFS, reading FFmpeg's own metadata output (`lavfi.r128.M`/`.I`) rather than a hand-rolled K-weighting/gating implementation -- loudness *measurement* needs to match the real ITU-R BS.1770 spec to mean anything, unlike the DSP effects above. By default, applies a heavily-smoothed (multi-second) real-time gain correction toward a configurable LUFS target. Two ways to prime it with a whole-file figure instead of that real-time ramp, both feeding `LoudnessNormalizer::primeWithPrescannedLufs()`, checked in this order: (1) `naikav::dsp::readTaggedLoudnessAsLufs()` reads a `R128_TRACK_GAIN`/`REPLAYGAIN_TRACK_GAIN` (or `_ALBUM_` fallback) container tag if present -- no decoding needed at all; (2) failing that, `naikav::dsp::prescanIntegratedLufs()` does a decode-only (no video, no device I/O) pass over the whole file. Either way, priming applies from the very first block instead of ramping in, and survives `reset()` (called on seek) instead of dropping back to zero gain.
 - **Automatic genre-based presets** (`AudioDspSettings.hpp`'s `presetForGenreTag()`): opt-in (`autoGenrePresetEnabled`) -- on file open, `PlayerController::applyGenrePresetIfEnabled()` reads the container's genre tag and, via simple case-insensitive keyword matching (not a real genre taxonomy), applies a matching canned preset, preserving the toggle itself so it doesn't turn itself off after one use.
 - **3D Surround, Stereo Widener & Balance** (`Surround3D.hpp` / `StereoWidener.hpp` / `BalanceControl.hpp`): run after loudness normalization, on the final output-channel-count buffer. `Surround3D` synthesizes spatial ambience on any stereo output (including plain stereo sources); `StereoWidener` does mid-side width adjustment; `BalanceControl` attenuates whichever channel the balance is pulled away from (the classic mixer "balance" behavior, not a mono-source "pan"). All three are 2-channel-only no-ops on other channel counts, all disabled/centered by default.
@@ -518,7 +564,7 @@ NaikAVPlayer provides a dedicated audio-only playback mode that activates automa
 
 NaikAVPlayer provides end-to-end subtitle handling supporting both embedded container streams and external sidecar files:
 
-- **Embedded Subtitle Stream Detection & Routing**: `Demuxer::open()` enumerates all `AVMEDIA_TYPE_SUBTITLE` streams in the media file (e.g. SubRip/SRT, ASS/SSA, WebVTT, MOV Text). When a track is selected, the demuxer routes packets to `m_subtitleQueue` (bounded 50-packet queue). During seek operations, `m_subtitleQueue` is cleared and packet timestamps from stale seek epochs are rejected using `m_seekGeneration`.
+- **Embedded Subtitle Stream Detection & Routing**: `Demuxer::open()` enumerates all `AVMEDIA_TYPE_SUBTITLE` streams in the media file (e.g. SubRip/SRT, ASS/SSA, WebVTT, MOV Text). When a track is selected, the demuxer routes packets to `m_subtitleQueue` (bounded 100-packet queue). During seek operations, `m_subtitleQueue` is cleared and packet timestamps from stale seek epochs are rejected using `m_seekGeneration`.
 - **External Subtitle File Support**: Users can load external subtitle files (`.srt`, `.vtt`, `.ass`, `.ssa`, `.sub`) through the native file dialog or hotkeys. External subtitle files adjacent to media files with matching names are automatically probed and loaded on file open. External subtitles are parsed upfront into memory (`<2ms`), enabling instant random seeks without disk I/O.
 - **ASS Tag Stripping & Text Sanitization**: `sanitizeSubtitleText()` filters ASS override tags (e.g., `{\pos(x,y)}`, `{\an8}`, `{\b1}`, `{\c&H00FFFF&}`), normalizes ASS dialogue field headers and hard/soft breaks (`\N`, `\n`, `\h`), and strips standard HTML formatting tags (`<i>`, `<b>`, `<font>`).
 - **Timing Synchronization & Delay Offset**: `SubtitleDecoder` matches active subtitle events against the video playback presentation timestamp (`currentPts`). Users can fine-tune subtitle synchronization in real-time in 50ms increments via the Subtitle menu or keyboard hotkeys (`G` / `H`), with delay offsets displayed in the UI.
@@ -578,7 +624,7 @@ NaikAVPlayer implements a high-performance, non-blocking frame export engine and
 - **Lossless Video Frame Export (`FrameExporter`)**: Defined in `src/video/FrameExporter.hpp` (header-only, lightweight). When the user presses `S` or triggers a screenshot:
   1. The player captures the current displayed `AVFrame` reference directly from the main render loop.
   2. Creates a sanitized filename derived from the active media source name, current system timestamp, and playback time offset (`NaikAVPlayer_<basename>_<YYYYMMDD_HHMMSS>_<MMmSSs>.png`).
-  3. Allocates an `AVCodecContext` configured with `AV_CODEC_ID_PNG`, converting planar YUV/NV12/NV21 data to `AV_PIX_FMT_RGB24` via `sws_scale`.
+  3. Allocates an `AVCodecContext` configured with `AV_CODEC_ID_PNG`, preserves source YUV matrix coefficients (BT.709 / BT.2020 / BT.601 / SMPTE 240M) and color range via `sws_setColorspaceDetails()`, and converts planar/packed frames to `AV_PIX_FMT_RGB24` via `sws_scale`.
   4. Encodes and writes the PNG packet directly to disk within the `screenshots/` output directory.
 - **On-Screen Animated Toast Notifications**: Floating UI feedback banner rendered at the top/bottom of the display for track changes, delay offsets, screenshot confirmations, speed changes, loop toggling, and errors. Toasts feature smooth alpha fade-in / fade-out animations and configurable durations (default 3.5s).
 - **Cursor & Controls Dock Inactivity Timer**: Tracked via `lastMouseActivityTime` in `main.cpp`. If no mouse movement, mouse button, mouse wheel, or keyboard key event is detected for 2.5 seconds during active playback (`PlayerState::PLAYING`), SDL cursor is hidden (`SDL_HideCursor()`) and ImGui controls dock alpha fades to zero. Any user interaction instantly restores cursor and dock visibility.
@@ -603,7 +649,7 @@ GitHub Actions ([ci.yml](.github/workflows/ci.yml)) runs two jobs:
 **`test-and-analysis`** (Native Linux Testing & Analysis, `ubuntu-latest`):
 - **Repository Integrity**: Fails the build if `README.md`, `help.md`, `LICENSE`, or a non-empty `licenses/` directory is missing.
 - **Warning Enforcement**: Builds are compiled with `-Werror` (`-DTREAT_WARNINGS_AS_ERRORS=ON`).
-- **Tests & Coverage**: Runs the `ctest` suite in Release, captures coverage with `lcov`, and uploads it to Codecov.
+- **Tests & Coverage**: Runs the `ctest` suite in Release, captures and filters coverage with `lcov` (`--ignore-errors negative,unused,gcov,inconsistent,inconsistent` for GCC 15 / `lcov` 2.x compatibility), and uploads it to Codecov.
 - **Static Analysis**: `cppcheck` over `src/` and `tests/` with `--error-exitcode=1` (passed `-I src/` so it resolves the subsystem-relative includes).
 - **Sanitizers**: Separate ASan/UBSan and TSan configure/build/test passes in Debug.
 - **Extra Configuration Check**: A `RelWithDebInfo` configure-and-build pass.
@@ -821,8 +867,19 @@ Every open failure now reports its reason — a toast for the command line,
 drag-and-drop and the file picker, and the reason text inside the typed-path
 dialog's error popup. A truncated download reports `moov atom not found`; a file
 that is not media at all reports `Invalid data found when processing input`.
-`build/ffprobe.exe <file>` gives the same verdict independently if you want to
+`build/Release/ffprobe.exe <file>` (or `build/ffprobe.exe <file>` for Ninja/MinGW) gives the same verdict independently if you want to
 confirm the file rather than the player.
+
+### CMake fails on Windows with `No CMAKE_C_COMPILER could be found` / `odbccp32.lib` or `gdi32.lib` errors
+
+When multiple Windows SDK versions are installed (for example, an incomplete or interrupted newer SDK like `10.0.26100.0` alongside a complete `10.0.22621.0`), the Visual Studio generator auto-selects the highest-numbered SDK and fails compiler detection or `try_compile` with `LINK : fatal error LNK1181: cannot open input file 'odbccp32.lib'` or `CVTRES : fatal error CVT1107: ... gdi32.lib is corrupt`.
+
+Either repair/remove the incomplete SDK in Visual Studio Installer, or build with Ninja from a VS 2022 x64 Developer Command Prompt initialized explicitly with a complete SDK version:
+```cmd
+"E:\vs_studio\VC\Auxiliary\Build\vcvars64.bat" 10.0.22621.0
+cmake -B build -G Ninja -DPLATFORM=WINDOWS -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+```
 
 ### The build fails on Raspberry Pi / ARM64 with unknown FFmpeg types
 

@@ -132,8 +132,9 @@ public:
         }
 
         // Convert source planar/packed frame into RGB24
+        const AVPixelFormat srcFmt = static_cast<AVPixelFormat>(srcFrame->format);
         SwsContext* swsCtx = sws_getContext(
-            width, height, static_cast<AVPixelFormat>(srcFrame->format),
+            width, height, srcFmt,
             width, height, AV_PIX_FMT_RGB24,
             SWS_BILINEAR, nullptr, nullptr, nullptr
         );
@@ -143,6 +144,36 @@ public:
             avcodec_free_context(&codecCtx);
             res.errorMessage = "Failed to create color conversion context";
             return res;
+        }
+
+        // Preserve source YUV matrix coefficients and range (BT.709 / BT.2020
+        // instead of libswscale's default BT.601 fallback).
+        const AVPixFmtDescriptor* srcDesc = av_pix_fmt_desc_get(srcFmt);
+        if (srcDesc && !(srcDesc->flags & AV_PIX_FMT_FLAG_RGB)) {
+            int cs = SWS_CS_SMPTE170M;
+            switch (srcFrame->colorspace) {
+            case AVCOL_SPC_BT709:
+                cs = SWS_CS_ITU709;
+                break;
+            case AVCOL_SPC_BT2020_NCL:
+            case AVCOL_SPC_BT2020_CL:
+                cs = SWS_CS_BT2020;
+                break;
+            case AVCOL_SPC_BT470BG:
+            case AVCOL_SPC_SMPTE170M:
+                cs = SWS_CS_SMPTE170M;
+                break;
+            case AVCOL_SPC_SMPTE240M:
+                cs = SWS_CS_SMPTE240M;
+                break;
+            default:
+                cs = (width >= 1280 || height >= 720) ? SWS_CS_ITU709 : SWS_CS_SMPTE170M;
+                break;
+            }
+            const int* invTable = sws_getCoefficients(cs);
+            const int* table = sws_getCoefficients(SWS_CS_ITU709);
+            const int srcRange = (srcFrame->color_range == AVCOL_RANGE_JPEG) ? 1 : 0;
+            sws_setColorspaceDetails(swsCtx, invTable, srcRange, table, 1, 0, 1 << 16, 1 << 16);
         }
 
         sws_scale(swsCtx, srcFrame->data, srcFrame->linesize, 0, height, rgbFrame->data, rgbFrame->linesize);

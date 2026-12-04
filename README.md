@@ -4,14 +4,14 @@
 [![GitHub Releases](https://img.shields.io/github/v/release/sanjeev-naik/NaikAVPlayer?logo=github&label=Release)](https://github.com/sanjeev-naik/NaikAVPlayer/releases)
 [![CI/CD Pipeline](https://github.com/sanjeev-naik/NaikAVPlayer/actions/workflows/ci.yml/badge.svg)](https://github.com/sanjeev-naik/NaikAVPlayer/actions/workflows/ci.yml)
 [![Coverage Status](https://codecov.io/gh/sanjeev-naik/NaikAVPlayer/graph/badge.svg)](https://codecov.io/gh/sanjeev-naik/NaikAVPlayer)
-[![C++ Standard](https://img.shields.io/badge/C%2B%2B-20%2F17-00599C?style=flat&logo=c%2B%2B)](https://en.cppreference.com/)
+[![C++ Standard](https://img.shields.io/badge/C%2B%2B-17-00599C?style=flat&logo=c%2B%2B)](https://en.cppreference.com/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux-blue?style=flat&logo=linux)](https://github.com/sanjeev-naik/NaikAVPlayer)
 [![FFmpeg](https://img.shields.io/badge/FFmpeg-n8.1.2-007808?style=flat&logo=ffmpeg)](https://ffmpeg.org/)
 [![SDL3](https://img.shields.io/badge/SDL-3.4.0-darkblue?style=flat)](https://www.libsdl.org/)
 [![ImGui](https://img.shields.io/badge/Dear%20ImGui-1.91.9-purple?style=flat)](https://github.com/ocornut/imgui)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-**[NaikAVPlayer](https://github.com/sanjeev-naik/NaikAVPlayer)** is an ultra-fast, native multi-threaded **C++20/C++17 media player and audio-video processing engine** engineered with direct [FFmpeg](https://ffmpeg.org/) libavcodec/libavformat APIs, [SDL3](https://www.libsdl.org/), and [Dear ImGui](https://github.com/ocornut/imgui). Designed for low-latency media rendering and professional audio processing, NaikAVPlayer bypasses bloated middleware frameworks in favor of direct GPU-mapped texture streaming, sub-10ms audio-video synchronization, hardware-accelerated video decoding (D3D11VA, DXVA2, QSV, NVDEC/CUVID, VAAPI, V4L2M2M), and a full 64-bit real-time digital signal processing (DSP) pipeline with [EBU R128](https://tech.ebu.ch/loudness) loudness normalization.
+**[NaikAVPlayer](https://github.com/sanjeev-naik/NaikAVPlayer)** is an ultra-fast, native multi-threaded **C++17 media player and audio-video processing engine** engineered with direct [FFmpeg](https://ffmpeg.org/) libavcodec/libavformat APIs, [SDL3](https://www.libsdl.org/), and [Dear ImGui](https://github.com/ocornut/imgui). Designed for low-latency media rendering and professional audio processing, NaikAVPlayer bypasses bloated middleware frameworks in favor of direct GPU-mapped texture streaming, sub-10ms audio-video synchronization, hardware-accelerated video decoding (D3D11VA, DXVA2, QSV, NVDEC/CUVID, VAAPI, V4L2M2M), and a real-time 32-bit float digital signal processing (DSP) pipeline (with 64-bit biquad filter state) and [EBU R128](https://tech.ebu.ch/loudness) loudness normalization.
 
 🔗 **Official Links & Resources:**
 - **Source Code & Repository:** [https://github.com/sanjeev-naik/NaikAVPlayer](https://github.com/sanjeev-naik/NaikAVPlayer)
@@ -51,12 +51,12 @@
   - **Live Controls & Persistence:** Accessible via `Shift+C` or the `[Color]` button in the controls dock; settings persist across sessions in `player_settings.txt`.
 - **Sub-10ms Audio-Video Synchronization:** Reconstructs the audio clock sample-accurately from PCM sample offsets to maintain A/V drift under 10ms. Because the demuxer is paced by audio consumption, video can never decode ahead to recover a deficit it starts with — so playback also holds the audio clock at the starting line until the first video frame is ready, rather than beginning every file already behind by however long the decoder took to open.
 - **Fullscreen, Cursor Auto-Hide & Usability Gestures:** Fullscreen mode toggling via `F11`, `Alt+Enter`, or double-clicking anywhere on the video canvas; automatic cursor and controls dock hiding after 2.5 seconds of playback inactivity; instant volume adjustment via `Up`/`Down` arrow keys (±5%), mouse wheel over video, or mute toggle (`M`); and auto-pausing background playback during native file explorer dialogs.
-- **Lossless Video Frame Screenshot Export:** Capture and export the current video frame as a full-resolution PNG image (`S` hotkey) saved directly to the `screenshots/` directory with automatic timestamps (`NaikAVPlayer_<basename>_<YYYYMMDD_HHMMSS>_<time>.png`) using FFmpeg's native PNG encoder and `sws_scale` RGB24 conversion, accompanied by animated on-screen Toast feedback.
+- **Lossless Video Frame Screenshot Export:** Capture and export the current video frame as a full-resolution PNG image (`S` hotkey) saved directly to the `screenshots/` directory with automatic timestamps (`NaikAVPlayer_<basename>_<YYYYMMDD_HHMMSS>_<time>.png`) using FFmpeg's native PNG encoder and `sws_scale` RGB24 conversion (preserving source YUV matrix coefficients and color range), accompanied by animated on-screen Toast feedback.
 - **Multiple Audio Track Switching & External Audio Support:** Full multi-stream container discovery for MP4/MKV files containing multiple embedded audio tracks (e.g. multi-language English/Japanese/Hindi, Director's commentary, stereo vs 5.1/7.1 surround). Supports seamless runtime audio track switching via the dedicated `[Audio]` headphone button or `B` hotkey without stalling video playback. Includes loading external standalone audio files (`.m4a`, `.aac`, `.ac3`, `.mp3`, `.wav`, `.flac`, `.ogg`, `.opus`, `.wma`, `.mka`) with automatic demuxer clock synchronization, switching back and forth between external and embedded tracks, and stream muting/disabling.
 - **Complete Subtitle Support (Internal & External):** Detects, decodes, and renders both embedded container subtitles (SRT, ASS, SSA, WebVTT, MOV Text) and external subtitle files (`.srt`, `.vtt`, `.ass`, `.ssa`, `.sub`). Features auto-detection of matching subtitle files adjacent to media, interactive track selection menu (`[CC]` button in controls dock), on-the-fly subtitle cycling (`V`), millisecond-accurate sync timing delay offset adjustments (`G` / `H`), and clean on-screen rendering with dark backdrop contrast overlays.
 - **Multichannel Audio Preservation:** Reads the source stream's real channel layout and drives 2.1/5.1/5.1(back)/7.1 straight through to a matching SDL3 multichannel device instead of always downmixing to stereo, with a device-native-channel check that flags when the OS is silently downmixing anyway, and a manual Auto / Force Stereo / Virtual Surround override.
 - **Virtual Surround & 3D Spatial Audio:** `VIRTUAL_SURROUND` folds a discrete 2.1/5.1/5.1(back)/7.1 source down to stereo with positional delay/filter cues (`SpatialDownmixer`) instead of a flat downmix, so surround content stays spatial on headphones/stereo speakers; a separate "3D Surround" ambience synthesizer (`Surround3D`) adds a similar spatial feel to any plain stereo source, and a mid-side Stereo Widener adjusts the perceived image width independently of either.
-- **Studio DSP Chain:** Live-adjustable true parametric 5-band EQ (frequency, Q, and gain all independently adjustable per band), a noise gate/expander, a soft-knee full-band compressor plus an independent 3-band multiband compressor (two crossover-split bands, each with its own threshold/ratio), a lookahead peak limiter (delay-line based, so the gain envelope reduces *ahead of* fast transients instead of only clamping after the fact), and a Linkwitz-Riley bass-management crossover — LFE tone control by default, with an optional true bass-redirect mode that highpasses every other channel and sums exactly what was removed into the LFE channel. A left/right balance control and 9 presets (see below) round out the chain. Runs on a float-internal signal path — every stage is a true no-op until explicitly configured.
+- **Studio DSP Chain:** Live-adjustable true parametric 5-band EQ (frequency, Q, and gain all independently adjustable per band), a noise gate/expander, a soft-knee full-band compressor plus an independent 3-band multiband compressor (two crossover-split bands, each with its own threshold/ratio), a Linkwitz-Riley bass-management crossover (LFE tone control by default, with an optional true bass-redirect mode that highpasses every other channel and sums exactly what was removed into the LFE channel), and a lookahead peak limiter (delay-line based, running after the crossover and outside the master bypass crossfade so the gain envelope reduces *ahead of* fast transients and bounds summed bass-redirect peaks). A left/right balance control and 9 presets (see below) round out the chain. Runs on an interleaved 32-bit float signal path (with 64-bit `double` biquad filter state) — every stage is a true no-op until explicitly configured.
 - **EBU R128 Loudness Normalization — Real-Time, Two-Pass, or Tag-Based:** Real-time integrated/momentary LUFS metering with a smoothed gain correction toward a configurable target. A file is also pre-scanned once (decode-only, no video, no device I/O) before playback starts and on seek, so the correct gain applies from the very first sample instead of ramping in — see `naikav::dsp::prescanIntegratedLufs()`. When a file already carries a ReplayGain or EBU R128 gain tag (`REPLAYGAIN_TRACK_GAIN`/`R128_TRACK_GAIN`, from taggers like `mp3gain`/`rsgain`/`loudgain` or the encoder itself), that's used instead — no decoding needed at all, and at least as accurate since it's exactly what already measured the whole file. See `naikav::dsp::readTaggedLoudnessAsLufs()`.
 - **Automatic Genre-Based Presets (opt-in):** When enabled, reads a file's genre tag on open and applies a matching preset (e.g. "Podcast"/"Speech" → Podcast, "Soundtrack" → Cinema) via simple keyword matching — see `naikav::dsp::presetForGenreTag()`.
 - **Dedicated Audio-Only Playback & Real-Time Visualizer:** Native, sample-accurate playback pipeline for audio-only formats (MP3, AAC, FLAC, OGG, WAV, etc.) with automatic exclusion of embedded album artwork (`AV_DISPOSITION_ATTACHED_PIC`) from the video pipeline. When an audio file is loaded, a hardware-accelerated, real-time reactive audio visualizer automatically takes over the main viewport with 4 visualization styles (Neon Equalizer Bars with falling peak physics and reflections, Smooth Flowing Waveform, Radial Audio Disc, and Mirrored Stereo Spectrum) and 4 color palettes (Cyberpunk, Sunset Fire, Mint Emerald, Electric Violet).
@@ -306,9 +306,9 @@ DSP Chain  ── Parametric EQ (5-band biquad, freq/Q/gain all adjustable)
            ──► Noise Gate (downward expander below threshold)
            ──► Compressor (soft-knee, linked multichannel)
            ──► Multiband Compressor (3 bands, 2 crossover splits)
-           ──► Limiter (lookahead delay line + fast attack, hard-ceiling backstop)
            ──► Bass-Management Crossover (Linkwitz-Riley 4th-order:
                LFE lowpass, optional highpass + redirect on other channels)
+           ──► Limiter (lookahead delay line + fast attack, hard-ceiling backstop)
      │
      ▼
 Loudness Normalization (EBU R128; real-time smoothed gain, a
@@ -368,7 +368,7 @@ NaikAVPlayer provides a dedicated audio-only playback mode that activates automa
 
 ### Frame Screenshot Export & Usability Pipeline
 
-- **PNG Screenshot Capture (`FrameExporter`)**: Extracts the current presentation `AVFrame`, converts it to RGB24 via `sws_scale`, and encodes it to a PNG image using FFmpeg's native PNG encoder. Output files are saved into `screenshots/NaikAVPlayer_<basename>_<YYYYMMDD_HHMMSS>_<time>.png`.
+- **PNG Screenshot Capture (`FrameExporter`)**: Extracts the current presentation `AVFrame`, preserves source YUV color matrix/range metadata, converts to RGB24 via `sws_scale`, and encodes to a PNG image using FFmpeg's native PNG encoder. Output files are saved into `screenshots/NaikAVPlayer_<basename>_<YYYYMMDD_HHMMSS>_<time>.png`.
 - **Toast Notifications**: Floating on-screen feedback toasts at the bottom/top of the screen for track changes, delay adjustments, screenshot exports, loop toggling, and errors.
 - **Auto-Hide Controls & Cursor**: Controls dock and mouse cursor fade out after 2.5 seconds of inactivity during video playback and restore upon any mouse or keyboard input.
 
@@ -475,19 +475,19 @@ sudo pacman -S --needed \
   ccache
 ```
 
-**Windows (Native MinGW-w64):**
-Ensure CMake 3.16+ and MinGW-w64 GCC are present in `PATH`. CMake automatically downloads prebuilt FFmpeg shared binaries during configuration.
+**Windows (Native MSVC / Ninja / MinGW-w64):**
+Ensure CMake 3.16+ and either MSVC (Visual Studio 2019/2022) or MinGW-w64 GCC are available. CMake automatically downloads prebuilt FFmpeg shared binaries during configuration (`thirdparty/ffmpeg/`) and fetches SDL3, Dear ImGui, and NFD.
 
 ---
 
 ### 2. Native Build Workflows
 
 #### Workflow 1: Development Build (`Debug`)
-Use for active daily development, GDB/LLDB debugging, and running unit test suites:
+Use for active daily development, GDB/LLDB debugging, and running unit test suites (note: single-config generators default `CMAKE_BUILD_TYPE` to `Release` if omitted):
 
 ```bash
 # 1. Configure for local development (Debug)
-cmake -B build-debug -DCMAKE_BUILD_TYPE=Debug
+cmake -B build-debug -DCMAKE_BUILD_TYPE=Debug -DPLATFORM=LINUX
 
 # 2. Build executable & test suite
 cmake --build build-debug -j$(nproc)
@@ -499,30 +499,45 @@ ctest --test-dir build-debug --output-on-failure
 *For Windows (MinGW):*
 ```powershell
 cmake -B build-debug -G "MinGW Makefiles" -DPLATFORM=WINDOWS -DCMAKE_BUILD_TYPE=Debug
-cmake --build build-debug
+cmake --build build-debug -j
+ctest --test-dir build-debug --output-on-failure
 ```
 
 #### Workflow 2: Production Build (`Release`)
-Generates optimized binaries (`-O3`) matched specifically to your local Linux system's `glibc` and library environment:
+Generates optimized binaries (`-O3` / `/O2`) matched specifically to your local system:
 
 ```bash
-# 1. Configure production release
+# 1. Configure production release (Release is the default on single-config generators)
 cmake -B build -DCMAKE_BUILD_TYPE=Release -DPLATFORM=LINUX
 
-# 2. Compile release executable
+# 2. Compile release executable & test suite
 cmake --build build -j$(nproc)
+
+# 3. Execute unit tests
+ctest --test-dir build --output-on-failure
 ```
 
-*For Windows (MSVC Native):*
+*For Windows (MSVC Native — Visual Studio 2022 multi-config):*
 ```cmd
 cmake -B build -G "Visual Studio 17 2022" -A x64 -DPLATFORM=WINDOWS
-cmake --build build --config Release
+cmake --build build --config Release --parallel
+ctest --test-dir build -C Release --output-on-failure
 ```
+*(Outputs `build\Release\NaikAVPlayer.exe`.)*
+
+*For Windows (MSVC + Ninja single-config — from a VS 2022 x64 Developer Command Prompt):*
+```cmd
+cmake -B build -G Ninja -DPLATFORM=WINDOWS -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+ctest --test-dir build --output-on-failure
+```
+*(Outputs `build\NaikAVPlayer.exe`. See [help.md](help.md#9-troubleshooting) if multiple Windows SDK versions are installed and the newest SDK is incomplete.)*
 
 *For Windows (MinGW):*
 ```powershell
 cmake -B build -G "MinGW Makefiles" -DPLATFORM=WINDOWS -DCMAKE_BUILD_TYPE=Release
-cmake --build build
+cmake --build build -j
+ctest --test-dir build --output-on-failure
 ```
 
 ---
@@ -574,8 +589,7 @@ To build native Windows 64-bit `.exe` binaries on a Linux workstation:
 > **Advanced Build Flags**: Additional CMake options are supported for analysis across build configurations:
 > `-DENABLE_SANITIZERS=ON` (ASan/UBSan, default `OFF`), `-DENABLE_TSAN=ON` (ThreadSanitizer, default `OFF`),
 > `-DTREAT_WARNINGS_AS_ERRORS=OFF` (`-Werror`, default `ON`), `-DENABLE_COVERAGE=OFF` (gcov/lcov
-> instrumentation, default `ON`), `-DNAIKAV_FORCE_BUNDLED_FFMPEG=OFF` (use the system FFmpeg instead of the
-> downloaded prebuilt one), plus the `RelWithDebInfo` and `MinSizeRel` build types.
+> instrumentation on `NaikAVPlayer_tests`, default `ON` except when `ENABLE_TSAN=ON`), `-DNAIKAV_FORCE_BUNDLED_FFMPEG=ON` (default `OFF`; forces bundled FFmpeg even on Linux ARM64, where system FFmpeg via `pkg-config` is used by default), plus the `RelWithDebInfo` and `MinSizeRel` build types.
 
 ---
 
@@ -597,7 +611,11 @@ sudo cmake --build build --target uninstall
 
 **Launch with media file argument:**
 
-- **Windows (PowerShell):**
+- **Windows (PowerShell — MSVC Visual Studio generator):**
+  ```powershell
+  .\build\Release\NaikAVPlayer.exe "C:\Path\To\video.mp4"
+  ```
+- **Windows (PowerShell — Ninja or MinGW single-config):**
   ```powershell
   .\build\NaikAVPlayer.exe "C:\Path\To\video.mp4"
   ```
@@ -612,8 +630,9 @@ sudo cmake --build build --target uninstall
 ```
 
 **Launch with console log output (Windows):**
-```bash
-./build/NaikAVPlayer.exe --console "/home/user/Videos/video.mp4"
+```powershell
+.\build\Release\NaikAVPlayer.exe --console "C:\Path\To\video.mp4"   # MSVC VS generator
+.\build\NaikAVPlayer.exe --console "C:\Path\To\video.mp4"           # Ninja / MinGW
 ```
 The Windows build is a GUI-subsystem executable with no console of its own, so
 its log output is discarded by default. `--console` attaches it to the terminal
@@ -625,7 +644,7 @@ effect when launched by double-click, and ignored on Linux.
 
 | Key / Gesture | Action |
 | :--- | :--- |
-| **`Spacebar`** | Toggle Play / Pause |
+| **`Spacebar`** | Toggle Play / Pause (or replay from `ENDED`) |
 | **`F11`** / **`Alt+Enter`** | Toggle Fullscreen Mode |
 | **`Double-Click`** (on video) | Toggle Fullscreen Mode |
 | **`M`** | Toggle Audio Mute / Unmute |
@@ -677,7 +696,7 @@ Every published release package archive includes:
 ## Frequently Asked Questions (FAQ)
 
 ### What makes NaikAVPlayer different from standard media players like VLC or MPV?
-NaikAVPlayer is designed as both a standalone, lightweight media player and a high-performance **native C++ reference engine**. It avoids heavy scripting layers and multi-process overhead by utilizing direct [FFmpeg](https://ffmpeg.org/) C APIs, direct GPU texture memory streaming via [SDL3](https://www.libsdl.org/), and an in-process 64-bit float DSP audio processing architecture with zero-allocation real-time loops.
+NaikAVPlayer is designed as both a standalone, lightweight media player and a high-performance **native C++ reference engine**. It avoids heavy scripting layers and multi-process overhead by utilizing direct [FFmpeg](https://ffmpeg.org/) C APIs, direct GPU texture memory streaming via [SDL3](https://www.libsdl.org/), and an in-process 32-bit float DSP audio processing architecture (with 64-bit biquad filter state) and zero-allocation real-time loops.
 
 ### How does NaikAVPlayer achieve sub-10ms Audio/Video synchronization?
 NaikAVPlayer utilizes an **Audio-Master Clock Reference**. The playback clock is reconstructed sample-accurately directly from the SDL3 audio stream consumer offset, accounting for hardware queue depth and resampling latency. The video thread paces frames against this microsecond-accurate timebase, and drops one only when it is both late *and* the packet queue is backed up — lateness alone does not mean the pipeline is behind, since a constant offset cannot be recovered by dropping anything (the demuxer is paced by audio, so video never gets the chance to decode ahead). Playback also prerolls the first video frame before starting the audio clock, so that offset does not arise in the first place.
