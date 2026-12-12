@@ -39,12 +39,13 @@ param(
     [switch]$CleanOnly,
 
     [switch]$CleanTools,
+    [switch]$Offline,
 
     [switch]$Sign,
     [string]$CertThumbprint = $env:NAIKAV_SIGN_THUMBPRINT,
     [string]$CertPfx = $env:NAIKAV_SIGN_PFX,
     [string]$CertPassword = $env:NAIKAV_SIGN_PASSWORD,
-    [string]$TimestampUrl = "http://timestamp.digicert.com",
+    [string]$TimestampUrl = "https://timestamp.digicert.com",
 
     [string]$OutputDir = "dist\installer"
 )
@@ -108,7 +109,16 @@ function Invoke-LoggedCommand {
     if ($Description) {
         Write-Log $Description
     }
-    Write-Log ("CMD: `"$FilePath`" " + ($Arguments -join " "))
+    $sanitizedArgs = [System.Collections.Generic.List[string]]::new()
+    for ($idx = 0; $idx -lt $Arguments.Count; $idx++) {
+        $arg = $Arguments[$idx]
+        $sanitizedArgs.Add($arg)
+        if ($arg -eq "/p" -and ($idx + 1) -lt $Arguments.Count) {
+            $sanitizedArgs.Add("***REDACTED***")
+            $idx++
+        }
+    }
+    Write-Log ("CMD: `"$FilePath`" " + ($sanitizedArgs -join " "))
     $prevPref = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     Push-Location $WorkingDirectory
@@ -127,7 +137,7 @@ function Invoke-LoggedCommand {
         Write-Host "    $text"
     }
     if ($exitCode -ne 0) {
-        throw "Command failed with exit code ${exitCode}: $FilePath $($Arguments -join ' ')"
+        throw "Command failed with exit code ${exitCode}: $FilePath $($sanitizedArgs -join ' ')"
     }
 }
 
@@ -706,11 +716,15 @@ try {
         Clear-BuildAndDependencies
     }
 
-    # Validate environment & bootstrap WiX if missing
+    # Validate environment & bootstrap WiX if missing (unless -Offline is set)
     Write-Log "Validating build environment and detecting dependencies" "STEP"
-    $envInfo = Inspect-BuildEnvironment -AllowAutoInstallWix
+    $allowOnlineWix = -not $Offline.IsPresent
+    $envInfo = Inspect-BuildEnvironment -AllowAutoInstallWix:$allowOnlineWix
     if ($envInfo.Issues.Count -gt 0) {
         throw ($envInfo.Issues -join "`n")
+    }
+    if ($Offline.IsPresent -and -not $envInfo.WixExe) {
+        throw "Offline build requested (-Offline), but WiX Toolset v5 ('wix.exe') is not cached locally."
     }
 
     $cmakeExe           = $envInfo.CmakeExe
@@ -818,12 +832,26 @@ try {
         Write-Log "Configuring and building NaikAVPlayer (Release / $Architecture)" "STEP"
         $needsFresh = ((Test-Path $BuildDir) -and (-not $SkipClean)) -or (-not (Test-Path (Join-Path $BuildDir "CMakeCache.txt")))
         $freshArg = if ($needsFresh -and (Test-Path $BuildDir)) { @("--fresh") } else { @() }
+        $offlineArgs = @()
+        if ($Offline.IsPresent) {
+            foreach ($cachedDep in @("sdl3-src", "imgui-src", "nativefiledialog-extended-src")) {
+                $depPath = Join-Path $BuildDir "_deps\$cachedDep"
+                if (-not (Test-Path $depPath)) {
+                    throw "Offline build requested (-Offline), but cached dependency is missing: $depPath"
+                }
+            }
+            if (-not (Test-Path (Join-Path $ThirdPartyDir "ffmpeg\include\libavcodec\avcodec.h"))) {
+                throw "Offline build requested (-Offline), but cached thirdparty\ffmpeg is missing."
+            }
+            $offlineArgs = @("-DFETCHCONTENT_FULLY_DISCONNECTED=ON")
+            Write-Log "Offline build mode enabled (-DFETCHCONTENT_FULLY_DISCONNECTED=ON)." "OK"
+        }
 
         if ($isSingleConfig) {
             Invoke-LoggedCommand -FilePath $cmakeExe -Arguments (@(
                 "-S", $RepoRoot,
                 "-B", $BuildDir
-            ) + $freshArg + @(
+            ) + $freshArg + $offlineArgs + @(
                 "-G", "Ninja",
                 "-DCMAKE_MAKE_PROGRAM=$ninjaExe",
                 "-DCMAKE_C_COMPILER=cl.exe",
@@ -836,7 +864,7 @@ try {
             Invoke-LoggedCommand -FilePath $cmakeExe -Arguments (@(
                 "-S", $RepoRoot,
                 "-B", $BuildDir
-            ) + $freshArg + @(
+            ) + $freshArg + $offlineArgs + @(
                 "-G", $cmakeGenerator,
                 "-A", $Architecture,
                 "-DCMAKE_GENERATOR_INSTANCE=$($selectedVs.installationPath)",
@@ -869,6 +897,25 @@ try {
         throw "Expected Release executable not found at: $exePath"
     }
     Write-Log "Verified Release executable: $exePath ($((Get-Item $exePath).Length) bytes)" "OK"
+
+    function Test-PeSecurityMitigations([string]$BinaryPath, [bool]$RequireCfg = $true) {
+        $bytes = [System.IO.File]::ReadAllBytes($BinaryPath)
+        $peOffset = [BitConverter]::ToInt32($bytes, 0x3C)
+        $optHeaderStart = $peOffset + 24
+        $dllChars = [BitConverter]::ToUInt16($bytes, $optHeaderStart + 70)
+        $hasHighEntropy = ($dllChars -band 0x0020) -ne 0
+        $hasDynamicBase = ($dllChars -band 0x0040) -ne 0
+        $hasNxCompat    = ($dllChars -band 0x0100) -ne 0
+        $hasGuardCf     = ($dllChars -band 0x4000) -ne 0
+        if (-not ($hasHighEntropy -and $hasDynamicBase -and $hasNxCompat)) {
+            throw "Binary $(Split-Path $BinaryPath -Leaf) failed PE ASLR/DEP security flags check (DllCharacteristics=0x$($dllChars.ToString('X4')))."
+        }
+        if ($RequireCfg -and -not $hasGuardCf) {
+            throw "Binary $(Split-Path $BinaryPath -Leaf) missing Control Flow Guard (/GUARD:CF) flag (DllCharacteristics=0x$($dllChars.ToString('X4')))."
+        }
+        Write-Log ("PE mitigations verified for {0}: HighEntropyVA={1}, DynamicBase={2}, NX={3}, GuardCF={4}" -f (Split-Path $BinaryPath -Leaf), $hasHighEntropy, $hasDynamicBase, $hasNxCompat, $hasGuardCf) "OK"
+    }
+    Test-PeSecurityMitigations -BinaryPath $exePath -RequireCfg $true
 
     # Resolve & Verify Runtime Dependencies
     Write-Log "Analyzing PE import graph and collecting runtime dependencies" "STEP"
@@ -941,7 +988,10 @@ try {
 
     Write-Log "Resolved $($requiredLocalDlls.Count) required runtime DLL(s):" "OK"
     foreach ($dll in ($requiredLocalDlls | Sort-Object)) {
-        Write-Log "  + $(Split-Path $dll -Leaf) ($((Get-Item $dll).Length) bytes)"
+        $dllLeaf = Split-Path $dll -Leaf
+        Write-Log "  + $dllLeaf ($((Get-Item $dll).Length) bytes)"
+        $requireCfg = ($dllLeaf -ieq "SDL3.dll")
+        Test-PeSecurityMitigations -BinaryPath $dll -RequireCfg $requireCfg
     }
 
     # Prepare Staging Directory
@@ -1074,6 +1124,22 @@ try {
         $msiFiles.Add($longName)
     }
     $fileView.GetType().InvokeMember("Close", "InvokeMethod", $null, $fileView, @()) | Out-Null
+
+    $caSql = 'SELECT `Action` FROM `CustomAction`'
+    $caView = $msiDb.GetType().InvokeMember("OpenView", "InvokeMethod", $null, $msiDb, ([object[]]@([string]$caSql)))
+    $caView.GetType().InvokeMember("Execute", "InvokeMethod", $null, $caView, @()) | Out-Null
+    $customActions = [System.Collections.Generic.List[string]]::new()
+    while ($true) {
+        $caRec = $caView.GetType().InvokeMember("Fetch", "InvokeMethod", $null, $caView, @())
+        if (-not $caRec) { break }
+        $customActions.Add($caRec.GetType().InvokeMember("StringData", "GetProperty", $null, $caRec, ([object[]]@([int]1))))
+    }
+    $caView.GetType().InvokeMember("Close", "InvokeMethod", $null, $caView, @()) | Out-Null
+    $unexpectedCa = @($customActions | Where-Object { $_ -ne "WixUIPrintEula_X64" })
+    if ($unexpectedCa.Count -gt 0) {
+        throw "MSI CustomAction table contains unexpected entries: $($unexpectedCa -join ', ')"
+    }
+
     [System.Runtime.InteropServices.Marshal]::ReleaseComObject($summaryInfo) | Out-Null
     [System.Runtime.InteropServices.Marshal]::ReleaseComObject($msiDb) | Out-Null
     [System.Runtime.InteropServices.Marshal]::ReleaseComObject($installerCom) | Out-Null

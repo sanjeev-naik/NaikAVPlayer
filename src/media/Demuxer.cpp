@@ -1,5 +1,6 @@
 #include "media/Demuxer.hpp"
 #include "core/FFmpegCompat.hpp"
+#include "core/LocalPathGuard.hpp"
 #include <cstdio>
 #include <iostream>
 #include <chrono>
@@ -181,9 +182,16 @@ void Demuxer::probeHdrMetadata() {
 bool Demuxer::open() {
     m_lastError.clear();
 
-    // Open video file with protocol whitelist restrictions (local file and pipe only)
+    if (!naikav::core::isLocalMediaPathAllowed(m_filename)) {
+        m_lastError = "network, UNC, and pipe media paths are disabled (offline-only mode)";
+        std::cerr << "Error: Rejected non-local media path '" << m_filename
+                  << "': " << m_lastError << std::endl;
+        return false;
+    }
+
+    // Open local media file only (strictly disable network and pipe protocols)
     AVDictionary* options = nullptr;
-    av_dict_set(&options, "protocol_whitelist", "file,pipe", 0);
+    av_dict_set(&options, "protocol_whitelist", "file", 0);
     
     int ret = avformat_open_input(&m_formatCtx, m_filename.c_str(), nullptr, &options);
     av_dict_free(&options);

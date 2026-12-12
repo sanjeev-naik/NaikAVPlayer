@@ -3642,15 +3642,49 @@ int main(int argc, char *argv[]) {
           f << "#EXTM3U\n"
             << "#EXTINF:-1,A Network Stream\n"
             << "http://example.com/stream.mp3\n"
+            << "#EXTINF:-1,A UNC Share\n"
+            << "\\\\attacker.example\\share\\stream.mp4\n"
+            << "#EXTINF:-1,A Pipe Input\n"
+            << "pipe:0\n"
             << "#EXTINF:-1,Local File\n"
             << fileA << "\n";
         }
         auto entries = naikav::playlist::loadM3U(m3uWithUrl.string());
         test_assert(entries.size() == 1,
-                    "loadM3U() skips a network-URL entry entirely");
+                    "loadM3U() skips network-URL, UNC, and pipe entries");
         test_assert(
             entries[0].path == fileA,
-            "loadM3U() still loads the local entry after skipping a URL");
+            "loadM3U() still loads the local entry after skipping remote entries");
+
+        // Direct LocalPathGuard policy checks
+        test_assert(naikav::core::isNetworkOrRemotePath("https://example.com/a.mp4"),
+                    "LocalPathGuard rejects https:// URLs");
+        test_assert(naikav::core::isNetworkOrRemotePath("rtsp://example.com/live"),
+                    "LocalPathGuard rejects rtsp:// URLs");
+        test_assert(naikav::core::isNetworkOrRemotePath("file:///C:/test.mp4"),
+                    "LocalPathGuard rejects file:// URIs");
+        test_assert(naikav::core::isNetworkOrRemotePath("PIPE:0"),
+                    "LocalPathGuard rejects pipe: pseudo-URIs case-insensitively");
+        test_assert(naikav::core::isNetworkOrRemotePath("\\\\server\\share\\video.mp4"),
+                    "LocalPathGuard rejects Windows UNC paths");
+        test_assert(naikav::core::isNetworkOrRemotePath("//server/share/video.mp4"),
+                    "LocalPathGuard rejects forward-slash UNC paths");
+        test_assert(naikav::core::isNetworkOrRemotePath("\\\\?\\UNC\\server\\share\\video.mp4"),
+                    "LocalPathGuard rejects extended UNC paths");
+        test_assert(naikav::core::isNetworkOrRemotePath("\\\\.\\PhysicalDrive0"),
+                    "LocalPathGuard rejects Win32 device namespace paths");
+        test_assert(naikav::core::isLocalMediaPathAllowed("\\\\?\\C:\\media\\clip.mp4"),
+                    "LocalPathGuard permits extended local drive paths");
+        test_assert(naikav::core::isLocalMediaPathAllowed(fileA),
+                    "LocalPathGuard permits standard local file paths");
+
+        // Demuxer::open() must refuse remote/UNC/pipe paths cleanly offline
+        ThreadSafeQueue<AVPacket *> vq(4), aq(4);
+        Demuxer remoteDemuxer("\\\\127.0.0.1\\nonexistent_share\\test.mp4", vq, aq);
+        test_assert(!remoteDemuxer.open(),
+                    "Demuxer::open() rejects UNC share paths under offline policy");
+        test_assert(remoteDemuxer.getLastError().find("offline-only") != std::string::npos,
+                    "Demuxer::open() surfaces clear offline-only rejection reason");
       }
 
       // SpectrumAnalyzer: the half-length real FFT, its untangling step

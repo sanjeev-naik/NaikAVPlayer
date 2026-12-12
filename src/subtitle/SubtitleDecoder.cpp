@@ -1,5 +1,6 @@
 #include "subtitle/SubtitleDecoder.hpp"
 #include "core/FFmpegCompat.hpp"
+#include "core/LocalPathGuard.hpp"
 #include <iostream>
 #include <fstream>
 #include <sstream>
@@ -258,6 +259,10 @@ void SubtitleDecoder::processPacket(AVPacket* pkt) {
 bool SubtitleDecoder::loadExternalFile(const std::string& filepath) {
     reset();
 
+    if (!naikav::core::isLocalMediaPathAllowed(filepath)) {
+        return false;
+    }
+
     // 1. Fast direct parser for common text subtitle formats (.srt, .vtt, .ass, .ssa)
     std::string ext = "";
     size_t dotPos = filepath.find_last_of('.');
@@ -293,7 +298,7 @@ bool SubtitleDecoder::loadExternalFile(const std::string& filepath) {
     // 2. FFmpeg demuxer / decoder fallback for other external subtitle formats (.sub, etc.)
     AVFormatContext* fmtCtx = nullptr;
     AVDictionary* options = nullptr;
-    av_dict_set(&options, "protocol_whitelist", "file,pipe", 0);
+    av_dict_set(&options, "protocol_whitelist", "file", 0);
 
     int ret = avformat_open_input(&fmtCtx, filepath.c_str(), nullptr, &options);
     av_dict_free(&options);

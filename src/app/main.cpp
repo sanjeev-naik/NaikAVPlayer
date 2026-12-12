@@ -1,4 +1,5 @@
 #define SDL_MAIN_HANDLED
+#include "core/LocalPathGuard.hpp"
 #include "player/PlayerController.hpp"
 #include "playlist/MediaFileFilter.hpp"
 #include "ui/PlayerUI.hpp"
@@ -19,6 +20,7 @@
 #include <algorithm>
 #include <cctype>
 #include <csignal>
+#include <cstring>
 #include <filesystem>
 
 #ifdef _WIN32
@@ -76,6 +78,24 @@ static void attachParentConsole() {
     }
     if (freopen_s(&dummy, "CONOUT$", "w", stderr) == 0) {
       std::cerr.clear();
+    }
+  }
+}
+
+// Removes the current working directory from the Windows DLL search path and
+// restricts dynamic loads to the application directory and System32. Must run
+// before SDL/NFD initialization or SetCurrentDirectoryW(%APPDATA%).
+static void hardenWindowsDllSearchOrder() {
+  SetDllDirectoryW(L"");
+  HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
+  if (kernel32) {
+    using SetDefaultDllDirectoriesFn = BOOL(WINAPI *)(DWORD);
+    FARPROC rawProc = GetProcAddress(kernel32, "SetDefaultDllDirectories");
+    if (rawProc) {
+      SetDefaultDllDirectoriesFn setDefaultDllDirs = nullptr;
+      std::memcpy(&setDefaultDllDirs, &rawProc, sizeof(setDefaultDllDirs));
+      constexpr DWORD kSearchAppAndSystem = 0x00000200u | 0x00000800u; // LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32
+      setDefaultDllDirs(kSearchAppAndSystem);
     }
   }
 }
@@ -314,6 +334,7 @@ static SDL_Colorspace getSDLColorspace(const AVFrame *frame) {
 
 int main(int argc, char *argv[]) {
 #ifdef _WIN32
+  hardenWindowsDllSearchOrder();
   // Scanned here, ahead of everything else, rather than in the main
   // argument loop further down: SDL/window/renderer/NFD initialization all
   // log before that loop is reached, and those messages are exactly the
@@ -362,7 +383,7 @@ int main(int argc, char *argv[]) {
   }
 
 #ifdef _WIN32
-  if (!mediaPath.empty() && mediaPath.find("://") == std::string::npos) {
+  if (!mediaPath.empty() && !naikav::core::isNetworkOrRemotePath(mediaPath)) {
     std::error_code ec;
     int wlen = MultiByteToWideChar(CP_UTF8, 0, mediaPath.c_str(), -1, nullptr, 0);
     if (wlen > 0) {
@@ -480,6 +501,7 @@ int main(int argc, char *argv[]) {
 
   // Bind ImGui to SDL3 and SDL_Renderer
   ImGui_ImplSDL3_InitForSDLRenderer(window, renderer);
+  ImGui::GetPlatformIO().Platform_OpenInShellFn = nullptr;
   ImGui_ImplSDLRenderer3_Init(renderer);
 
   // Initialize player modules
