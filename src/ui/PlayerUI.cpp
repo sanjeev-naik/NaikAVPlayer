@@ -5,6 +5,7 @@
 #include <cstring>
 #include <numeric>
 #include <imgui.h>
+#include <SDL3/SDL_filesystem.h>
 #include <iostream>
 
 PlayerUI::PlayerUI(PlayerController &controller)
@@ -22,33 +23,33 @@ void PlayerUI::init() {
   ImGuiIO &io = ImGui::GetIO();
 
   // Candidate paths to search for the bundled Noto Sans open-source fonts
-  std::string regularPaths[] = {
-      "assets/fonts/NotoSans-Regular.ttf",
-      "../assets/fonts/NotoSans-Regular.ttf",
-      "../../assets/fonts/NotoSans-Regular.ttf",
-      "./NotoSans-Regular.ttf"
+  std::vector<std::string> regularPaths;
+  std::vector<std::string> boldPaths;
+  if (const char *basePath = SDL_GetBasePath()) {
+    regularPaths.emplace_back(std::string(basePath) + "assets/fonts/NotoSans-Regular.ttf");
+    boldPaths.emplace_back(std::string(basePath) + "assets/fonts/NotoSans-Bold.ttf");
+  }
+  regularPaths.emplace_back("assets/fonts/NotoSans-Regular.ttf");
+  regularPaths.emplace_back("../assets/fonts/NotoSans-Regular.ttf");
+  regularPaths.emplace_back("../../assets/fonts/NotoSans-Regular.ttf");
+  regularPaths.emplace_back("./NotoSans-Regular.ttf");
 #ifdef __linux__
-      ,
-      "/usr/local/share/NaikAVPlayer/fonts/NotoSans-Regular.ttf",
-      "/usr/share/NaikAVPlayer/fonts/NotoSans-Regular.ttf"
+  regularPaths.emplace_back("/usr/local/share/NaikAVPlayer/fonts/NotoSans-Regular.ttf");
+  regularPaths.emplace_back("/usr/share/NaikAVPlayer/fonts/NotoSans-Regular.ttf");
 #endif
-  };
 
-  std::string boldPaths[] = {
-      "assets/fonts/NotoSans-Bold.ttf",
-      "../assets/fonts/NotoSans-Bold.ttf",
-      "../../assets/fonts/NotoSans-Bold.ttf",
-      "./NotoSans-Bold.ttf"
+  boldPaths.emplace_back("assets/fonts/NotoSans-Bold.ttf");
+  boldPaths.emplace_back("../assets/fonts/NotoSans-Bold.ttf");
+  boldPaths.emplace_back("../../assets/fonts/NotoSans-Bold.ttf");
+  boldPaths.emplace_back("./NotoSans-Bold.ttf");
 #ifdef __linux__
-      ,
-      "/usr/local/share/NaikAVPlayer/fonts/NotoSans-Bold.ttf",
-      "/usr/share/NaikAVPlayer/fonts/NotoSans-Bold.ttf"
+  boldPaths.emplace_back("/usr/local/share/NaikAVPlayer/fonts/NotoSans-Bold.ttf");
+  boldPaths.emplace_back("/usr/share/NaikAVPlayer/fonts/NotoSans-Bold.ttf");
 #endif
-  };
 
   std::string foundRegularPath = "";
   auto regularIt =
-      std::find_if(std::begin(regularPaths), std::end(regularPaths),
+      std::find_if(regularPaths.begin(), regularPaths.end(),
                    [](const std::string &path) {
                      if (FILE *f = std::fopen(path.c_str(), "rb")) {
                        std::fclose(f);
@@ -56,12 +57,12 @@ void PlayerUI::init() {
                      }
                      return false;
                    });
-  if (regularIt != std::end(regularPaths)) {
+  if (regularIt != regularPaths.end()) {
     foundRegularPath = *regularIt;
   }
 
   std::string foundBoldPath = "";
-  auto boldIt = std::find_if(std::begin(boldPaths), std::end(boldPaths),
+  auto boldIt = std::find_if(boldPaths.begin(), boldPaths.end(),
                              [](const std::string &path) {
                                if (FILE *f = std::fopen(path.c_str(), "rb")) {
                                  std::fclose(f);
@@ -69,7 +70,7 @@ void PlayerUI::init() {
                                }
                                return false;
                              });
-  if (boldIt != std::end(boldPaths)) {
+  if (boldIt != boldPaths.end()) {
     foundBoldPath = *boldIt;
   }
 

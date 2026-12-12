@@ -138,7 +138,7 @@ cmake -B build -G Ninja -DPLATFORM=WINDOWS -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ctest --test-dir build --output-on-failure
 ```
-*(Produces `build\NaikAVPlayer.exe`. If multiple Windows SDK versions are installed and the newest is incomplete, initialize the prompt with a complete SDK version such as `"E:\vs_studio\VC\Auxiliary\Build\vcvars64.bat" 10.0.22621.0` — see [Section 9](#9-troubleshooting).)*
+*(Produces `build\NaikAVPlayer.exe`. If multiple Windows SDK versions are installed and the newest is incomplete, initialize the prompt with a complete SDK version via `VsDevCmd.bat -arch=x64 -winsdk=10.0.22621.0`, or run `generate_msi.bat` which auto-selects a complete SDK — see [Section 9](#9-troubleshooting).)*
 
 *Windows (MinGW):*
 ```powershell
@@ -254,14 +254,17 @@ The `RelWithDebInfo` and `MinSizeRel` build types are also supported.
 
 ---
 
-### Install & Uninstall (Linux)
+### Install & Uninstall
 
-**Install to `/usr/local/`:**
+**Windows MSI Installer:**
+Generate a self-contained Windows x64 MSI installer (`dist/installer/NaikAVPlayer_<Version>_x64.msi`) via `generate_msi.bat` (or `.\generate_msi.ps1`). Installed builds store user settings (`player_settings.txt`), playlists (`playlist.m3u8`), ImGui state (`imgui.ini`), and screenshots (`screenshots/`) under `%APPDATA%\NaikAVPlayer\`. See [README_INSTALLER.md](README_INSTALLER.md) for full details.
+
+**Linux (`/usr/local/`):**
 ```bash
 sudo cmake --install build
 ```
 
-**Uninstall:**
+**Linux Uninstall:**
 ```bash
 sudo cmake --build build --target uninstall
 ```
@@ -466,7 +469,7 @@ Sources are grouped by subsystem under `src/`. Headers are included by that subs
 
 ```text
 src/
-├── app/       main.cpp — entry point, SDL window/event loop, render loop, CLI flags
+├── app/       main.cpp, resource.rc, app.manifest — entry point, SDL window/event loop, render loop, CLI flags, Win32 icon/version/DPI manifest
 ├── audio/     AudioDecoder.{hpp,cpp}, AudioTrack.hpp — decode, resample, SDL callback, track models, output selectors
 │   └── dsp/   header-only DSP module (see Section 5b)
 ├── core/      ThreadSafeQueue.hpp, MetricRing.hpp, PipelineMetrics.hpp, FFmpegCompat.hpp
@@ -867,16 +870,16 @@ Every open failure now reports its reason — a toast for the command line,
 drag-and-drop and the file picker, and the reason text inside the typed-path
 dialog's error popup. A truncated download reports `moov atom not found`; a file
 that is not media at all reports `Invalid data found when processing input`.
-`build/Release/ffprobe.exe <file>` (or `build/ffprobe.exe <file>` for Ninja/MinGW) gives the same verdict independently if you want to
+`thirdparty/ffmpeg/bin/ffprobe.exe <file>` (or `build/Release/ffprobe.exe <file>` in the CMake output dir) gives the same verdict independently if you want to
 confirm the file rather than the player.
 
 ### CMake fails on Windows with `No CMAKE_C_COMPILER could be found` / `odbccp32.lib` or `gdi32.lib` errors
 
 When multiple Windows SDK versions are installed (for example, an incomplete or interrupted newer SDK like `10.0.26100.0` alongside a complete `10.0.22621.0`), the Visual Studio generator auto-selects the highest-numbered SDK and fails compiler detection or `try_compile` with `LINK : fatal error LNK1181: cannot open input file 'odbccp32.lib'` or `CVTRES : fatal error CVT1107: ... gdi32.lib is corrupt`.
 
-Either repair/remove the incomplete SDK in Visual Studio Installer, or build with Ninja from a VS 2022 x64 Developer Command Prompt initialized explicitly with a complete SDK version:
+Either repair/remove the incomplete SDK in Visual Studio Installer, use `generate_msi.bat` (which automatically detects and selects a complete SDK), or build with Ninja from a VS 2022 x64 Developer Command Prompt initialized explicitly with a complete SDK version:
 ```cmd
-"E:\vs_studio\VC\Auxiliary\Build\vcvars64.bat" 10.0.22621.0
+"C:\Program Files\Microsoft Visual Studio\2022\Community\Common7\Tools\VsDevCmd.bat" -arch=x64 -host_arch=x64 -winsdk=10.0.22621.0
 cmake -B build -G Ninja -DPLATFORM=WINDOWS -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ```

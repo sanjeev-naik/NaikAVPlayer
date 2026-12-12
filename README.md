@@ -48,10 +48,10 @@
 - **Picture Adjustment & GPU-Accelerated White Balance:** Full-pipeline picture controls (brightness, contrast, saturation, color temperature 3000K–12000K, and green-magenta tint) applicable to all media sources (SDR and HDR). White balance gains are derived from the Planckian locus (Kim et al. cubic approximation) normalized against D65 and perceptual luminance.
   - **GPU Hardware Acceleration for Temperature & Tint:** Pure white-balance adjustments are offloaded directly to the GPU texture pipeline via SDL3 linear color modulation (`SDL_SetTextureColorModFloat`). Frames remain on the zero-copy hardware decoding path (`useNative = true`) in planar YUV (12 bpp) with **~0% CPU overhead** — ensuring fluid 60+ FPS playback on resource-constrained platforms like Raspberry Pi.
   - **Seamless Software Fallback:** Adjusting non-linear/affine parameters (brightness, contrast, saturation) seamlessly invokes the multi-threaded CPU conversion pipeline (`ColorAdjuster`), dynamically capped to the display window dimensions to prevent wasteful processing. On HDR files with tone mapping active, all adjustments fold directly into the tone mapper's lookup tables at zero extra cost.
-  - **Live Controls & Persistence:** Accessible via `Shift+C` or the `[Color]` button in the controls dock; settings persist across sessions in `player_settings.txt`.
+  - **Live Controls & Persistence:** Accessible via `Shift+C` or the `[Color]` button in the controls dock; settings persist across sessions in `player_settings.txt` (in the working directory for portable/source builds, or `%APPDATA%\NaikAVPlayer\` when installed via the Windows MSI installer).
 - **Sub-10ms Audio-Video Synchronization:** Reconstructs the audio clock sample-accurately from PCM sample offsets to maintain A/V drift under 10ms. Because the demuxer is paced by audio consumption, video can never decode ahead to recover a deficit it starts with — so playback also holds the audio clock at the starting line until the first video frame is ready, rather than beginning every file already behind by however long the decoder took to open.
 - **Fullscreen, Cursor Auto-Hide & Usability Gestures:** Fullscreen mode toggling via `F11`, `Alt+Enter`, or double-clicking anywhere on the video canvas; automatic cursor and controls dock hiding after 2.5 seconds of playback inactivity; instant volume adjustment via `Up`/`Down` arrow keys (±5%), mouse wheel over video, or mute toggle (`M`); and auto-pausing background playback during native file explorer dialogs.
-- **Lossless Video Frame Screenshot Export:** Capture and export the current video frame as a full-resolution PNG image (`S` hotkey) saved directly to the `screenshots/` directory with automatic timestamps (`NaikAVPlayer_<basename>_<YYYYMMDD_HHMMSS>_<time>.png`) using FFmpeg's native PNG encoder and `sws_scale` RGB24 conversion (preserving source YUV matrix coefficients and color range), accompanied by animated on-screen Toast feedback.
+- **Lossless Video Frame Screenshot Export:** Capture and export the current video frame as a full-resolution PNG image (`S` hotkey) saved directly to `screenshots/` (under `%APPDATA%\NaikAVPlayer\screenshots\` when MSI-installed) with automatic timestamps (`NaikAVPlayer_<basename>_<YYYYMMDD_HHMMSS>_<time>.png`) using FFmpeg's native PNG encoder and `sws_scale` RGB24 conversion (preserving source YUV matrix coefficients and color range), accompanied by animated on-screen Toast feedback.
 - **Multiple Audio Track Switching & External Audio Support:** Full multi-stream container discovery for MP4/MKV files containing multiple embedded audio tracks (e.g. multi-language English/Japanese/Hindi, Director's commentary, stereo vs 5.1/7.1 surround). Supports seamless runtime audio track switching via the dedicated `[Audio]` headphone button or `B` hotkey without stalling video playback. Includes loading external standalone audio files (`.m4a`, `.aac`, `.ac3`, `.mp3`, `.wav`, `.flac`, `.ogg`, `.opus`, `.wma`, `.mka`) with automatic demuxer clock synchronization, switching back and forth between external and embedded tracks, and stream muting/disabling.
 - **Complete Subtitle Support (Internal & External):** Detects, decodes, and renders both embedded container subtitles (SRT, ASS, SSA, WebVTT, MOV Text) and external subtitle files (`.srt`, `.vtt`, `.ass`, `.ssa`, `.sub`). Features auto-detection of matching subtitle files adjacent to media, interactive track selection menu (`[CC]` button in controls dock), on-the-fly subtitle cycling (`V`), millisecond-accurate sync timing delay offset adjustments (`G` / `H`), and clean on-screen rendering with dark backdrop contrast overlays.
 - **Multichannel Audio Preservation:** Reads the source stream's real channel layout and drives 2.1/5.1/5.1(back)/7.1 straight through to a matching SDL3 multichannel device instead of always downmixing to stereo, with a device-native-channel check that flags when the OS is silently downmixing anyway, and a manual Auto / Force Stereo / Virtual Surround override.
@@ -593,14 +593,21 @@ To build native Windows 64-bit `.exe` binaries on a Linux workstation:
 
 ---
 
-### Install & Uninstall (Linux)
+### Install & Uninstall
 
-**Install to `/usr/local/`:**
+**Windows MSI Installer (Recommended for End Users):**
+Build a self-contained 64-bit Windows MSI installer (`dist/installer/NaikAVPlayer_<Version>_x64.msi`) using:
+```bat
+generate_msi.bat
+```
+See [README_INSTALLER.md](README_INSTALLER.md) for interactive menu options, CI/CD CLI flags (`--build`, `--rebuild`, `--validate`, `--clean-installer`, `--clean-dependencies`), silent deployment, and troubleshooting.
+
+**Linux (`cmake --install`):**
 ```bash
 sudo cmake --install build
 ```
 
-**Uninstall:**
+**Linux Uninstall:**
 ```bash
 sudo cmake --build build --target uninstall
 ```
@@ -689,7 +696,7 @@ Every published release package archive includes:
   - `LICENSE.nfd` (nativefiledialog-extended Zlib License)
   - `LICENSE.winpthread` (MinGW Winpthread License — retained for locally MinGW-built binaries; not applicable to the MSVC release build above)
 - **Documentation**: `README.md` and `help.md`
-- **Assets**: Fonts and icons in `assets/`
+- **Assets**: Fonts and icons (`app_icon.png`, `app_icon.bmp`, `app_icon.ico`) in `assets/`
 
 ---
 

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(NaikAVPlayer C CXX)
+project(NaikAVPlayer VERSION 1.0.0 LANGUAGES C CXX)
 
 # Enforce C++17 standard
 set(CMAKE_CXX_STANDARD 17)
@@ -240,7 +240,6 @@ add_library(imgui STATIC
     ${imgui_SOURCE_DIR}/imgui_draw.cpp
     ${imgui_SOURCE_DIR}/imgui_widgets.cpp
     ${imgui_SOURCE_DIR}/imgui_tables.cpp
-    ${imgui_SOURCE_DIR}/imgui_demo.cpp
     ${imgui_SOURCE_DIR}/backends/imgui_impl_sdl3.cpp
     ${imgui_SOURCE_DIR}/backends/imgui_impl_sdlrenderer3.cpp
 )

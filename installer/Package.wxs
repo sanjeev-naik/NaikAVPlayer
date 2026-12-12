@@ -1,0 +1,230 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+
+  <Package Name="NaikAVPlayer"
+           Manufacturer="NaikAVPlayer Project"
+           Version="$(var.Version)"
+           UpgradeCode="7E9B4C2A-8F1D-4E5B-9A3C-6D2F1E8A4B70"
+           Scope="perMachine"
+           InstallerVersion="500"
+           Compressed="yes"
+           Language="1033">
+
+    <SummaryInformation Description="NaikAVPlayer Native C++ Media Engine Installer"
+                        Manufacturer="NaikAVPlayer Project"
+                        Comments="High-performance native C++17 audio/video player (FFmpeg, SDL3, Dear ImGui)" />
+
+    <!-- Prevent downgrades; automatically upgrade older compatible versions.
+         Same-version MSI invocations enter Windows Installer Maintenance mode (Repair/Change/Remove). -->
+    <MajorUpgrade Schedule="afterInstallInitialize"
+                  DowngradeErrorMessage="A newer version of [ProductName] is already installed. Setup will now exit."
+                  AllowSameVersionUpgrades="no" />
+
+    <!-- Embed compressed CAB inside the MSI for single-file offline installation -->
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <!-- Application icon & Add/Remove Programs metadata -->
+    <Icon Id="AppIcon.ico" SourceFile="$(var.AppIconPath)" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon.ico" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/sanjeev-naik/NaikAVPlayer" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/sanjeev-naik/NaikAVPlayer" />
+    <Property Id="ARPCOMMENTS" Value="Lightweight native C++17 media player and real-time audio DSP engine." />
+
+    <!-- Branding & License UI -->
+    <WixVariable Id="WixUIBannerBmp" Value="$(var.AssetsDir)\banner.bmp" />
+    <WixVariable Id="WixUIDialogBmp" Value="$(var.AssetsDir)\dialog.bmp" />
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.AssetsDir)\License.rtf" />
+
+    <ui:WixUI Id="WixUI_FeatureTree" />
+
+    <!-- Installation directory layout -->
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="NaikAVPlayer">
+        <Directory Id="AssetsInstallFolder" Name="assets">
+          <Directory Id="FontsInstallFolder" Name="fonts" />
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ApplicationProgramsFolder" Name="NaikAVPlayer" />
+    </StandardDirectory>
+
+    <StandardDirectory Id="DesktopFolder" />
+
+    <!-- Core application executable and runtime bundle -->
+    <ComponentGroup Id="CoreComponents" Directory="INSTALLFOLDER">
+      <Component Id="MainExecutableComponent" Guid="A14E2F90-7C3B-4A88-9F12-104D6B9E3C01">
+        <File Id="NaikAVPlayerExe" Source="$(var.StagingDir)\NaikAVPlayer.exe" KeyPath="yes" />
+        <File Id="InstalledFlagFile" Source="$(var.StagingDir)\installed.flag" />
+        <RegistryValue Root="HKLM"
+                       Key="Software\NaikAVPlayer"
+                       Name="InstallPath"
+                       Type="string"
+                       Value="[INSTALLFOLDER]" />
+        <RegistryValue Root="HKLM"
+                       Key="Software\NaikAVPlayer"
+                       Name="Version"
+                       Type="string"
+                       Value="$(var.Version)" />
+      </Component>
+
+      <Files Include="$(var.StagingDir)\**">
+        <Exclude Files="$(var.StagingDir)\NaikAVPlayer.exe" />
+        <Exclude Files="$(var.StagingDir)\installed.flag" />
+        <Exclude Files="$(var.StagingDir)\assets\fonts\NotoSans-Regular.ttf" />
+        <Exclude Files="$(var.StagingDir)\assets\fonts\NotoSans-Bold.ttf" />
+      </Files>
+    </ComponentGroup>
+
+    <ComponentGroup Id="FontComponents" Directory="FontsInstallFolder">
+      <Component Id="NotoSansRegularFontComponent" Guid="E58C6D34-B07F-4E2C-D156-548BA03C7005">
+        <File Id="NotoSansRegularTtf"
+              Source="$(var.StagingDir)\assets\fonts\NotoSans-Regular.ttf"
+              DefaultLanguage="0"
+              KeyPath="yes" />
+      </Component>
+      <Component Id="NotoSansBoldFontComponent" Guid="F69D7E45-C180-4F3D-E267-659CB14D8106">
+        <File Id="NotoSansBoldTtf"
+              Source="$(var.StagingDir)\assets\fonts\NotoSans-Bold.ttf"
+              DefaultLanguage="0"
+              KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <!-- Start Menu shortcut -->
+    <ComponentGroup Id="StartMenuComponents" Directory="ApplicationProgramsFolder">
+      <Component Id="StartMenuShortcutComponent" Guid="B25F3A01-8D4C-4B99-AE23-215E7C0F4D02">
+        <Shortcut Id="StartMenuShortcut"
+                  Name="NaikAVPlayer"
+                  Description="Launch NaikAVPlayer Media Player"
+                  Target="[INSTALLFOLDER]NaikAVPlayer.exe"
+                  WorkingDirectory="INSTALLFOLDER"
+                  Icon="AppIcon.ico" />
+        <RemoveFolder Id="CleanStartMenuFolder" On="uninstall" />
+        <RegistryValue Root="HKCU"
+                       Key="Software\NaikAVPlayer"
+                       Name="StartMenuShortcut"
+                       Type="integer"
+                       Value="1"
+                       KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <!-- Optional Desktop shortcut -->
+    <ComponentGroup Id="DesktopShortcutComponents" Directory="DesktopFolder">
+      <Component Id="DesktopShortcutComponent" Guid="C36A4B12-9E5D-4C0A-BF34-326F8D1A5E03">
+        <Shortcut Id="DesktopShortcut"
+                  Name="NaikAVPlayer"
+                  Description="Launch NaikAVPlayer Media Player"
+                  Target="[INSTALLFOLDER]NaikAVPlayer.exe"
+                  WorkingDirectory="INSTALLFOLDER"
+                  Icon="AppIcon.ico" />
+        <RegistryValue Root="HKCU"
+                       Key="Software\NaikAVPlayer"
+                       Name="DesktopShortcut"
+                       Type="integer"
+                       Value="1"
+                       KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <!-- Optional non-intrusive file associations (OpenWithProgids + Default Apps Capabilities).
+         Never overwrites existing user defaults or extension default ProgIds. -->
+    <ComponentGroup Id="FileAssociationComponents" Directory="INSTALLFOLDER">
+      <Component Id="FileAssociationProgIdComponent" Guid="D47B5C23-AF6E-4D1B-C045-437A9E2B6F04">
+        <RegistryValue Root="HKLM"
+                       Key="Software\Classes\NaikAVPlayer.Media"
+                       Type="string"
+                       Value="NaikAVPlayer Media File"
+                       KeyPath="yes" />
+        <RegistryValue Root="HKLM"
+                       Key="Software\Classes\NaikAVPlayer.Media\DefaultIcon"
+                       Type="string"
+                       Value="[INSTALLFOLDER]NaikAVPlayer.exe,0" />
+        <RegistryValue Root="HKLM"
+                       Key="Software\Classes\NaikAVPlayer.Media\shell\open\command"
+                       Type="string"
+                       Value="&quot;[INSTALLFOLDER]NaikAVPlayer.exe&quot; &quot;%1&quot;" />
+
+        <!-- Applications entry for Windows Open With list -->
+        <RegistryValue Root="HKLM"
+                       Key="Software\Classes\Applications\NaikAVPlayer.exe"
+                       Name="FriendlyAppName"
+                       Type="string"
+                       Value="NaikAVPlayer" />
+        <RegistryValue Root="HKLM"
+                       Key="Software\Classes\Applications\NaikAVPlayer.exe\shell\open\command"
+                       Type="string"
+                       Value="&quot;[INSTALLFOLDER]NaikAVPlayer.exe&quot; &quot;%1&quot;" />
+
+        <!-- Windows Default Apps Capabilities registration -->
+        <RegistryValue Root="HKLM"
+                       Key="Software\RegisteredApplications"
+                       Name="NaikAVPlayer"
+                       Type="string"
+                       Value="Software\Clients\Media\NaikAVPlayer\Capabilities" />
+        <RegistryValue Root="HKLM"
+                       Key="Software\Clients\Media\NaikAVPlayer\Capabilities"
+                       Name="ApplicationName"
+                       Type="string"
+                       Value="NaikAVPlayer" />
+        <RegistryValue Root="HKLM"
+                       Key="Software\Clients\Media\NaikAVPlayer\Capabilities"
+                       Name="ApplicationDescription"
+                       Type="string"
+                       Value="Lightweight native C++17 audio and video player with hardware decoding and studio DSP." />
+
+        <!-- Supported Video Formats (.mp4, .mkv, .avi, .mov, .webm) -->
+        <?foreach Ext in mp4;mkv;avi;mov;webm;m4a;aac;ac3;mp3;wav;flac;ogg;opus;wma;mka?>
+          <RegistryValue Root="HKLM"
+                         Key="Software\Classes\.$(var.Ext)\OpenWithProgids"
+                         Name="NaikAVPlayer.Media"
+                         Type="string"
+                         Value="" />
+          <RegistryValue Root="HKLM"
+                         Key="Software\Classes\Applications\NaikAVPlayer.exe\SupportedTypes"
+                         Name=".$(var.Ext)"
+                         Type="string"
+                         Value="" />
+          <RegistryValue Root="HKLM"
+                         Key="Software\Clients\Media\NaikAVPlayer\Capabilities\FileAssociations"
+                         Name=".$(var.Ext)"
+                         Type="string"
+                         Value="NaikAVPlayer.Media" />
+        <?endforeach?>
+      </Component>
+    </ComponentGroup>
+
+    <!-- Feature tree -->
+    <Feature Id="MainApplication"
+             Title="NaikAVPlayer Core Application"
+             Description="NaikAVPlayer executable, FFmpeg LGPL codecs, SDL3 runtime, Noto Sans fonts, and documentation."
+             Level="1"
+             AllowAbsent="no"
+             ConfigurableDirectory="INSTALLFOLDER"
+             AllowAdvertise="no">
+      <ComponentGroupRef Id="CoreComponents" />
+      <ComponentGroupRef Id="FontComponents" />
+      <ComponentGroupRef Id="StartMenuComponents" />
+    </Feature>
+
+    <Feature Id="DesktopShortcut"
+             Title="Desktop Shortcut"
+             Description="Create a NaikAVPlayer shortcut on your Desktop."
+             Level="1"
+             AllowAdvertise="no">
+      <ComponentGroupRef Id="DesktopShortcutComponents" />
+    </Feature>
+
+    <Feature Id="FileAssociations"
+             Title="Media File Associations"
+             Description="Register NaikAVPlayer in Windows 'Open With' and Default Apps for supported video (.mp4, .mkv, .avi, .mov, .webm) and audio (.mp3, .flac, .wav, .m4a, .aac, .ogg, .opus, .ac3, .wma, .mka) files without changing your current defaults."
+             Level="1"
+             AllowAdvertise="no">
+      <ComponentGroupRef Id="FileAssociationComponents" />
+    </Feature>
+
+  </Package>
+</Wix>
