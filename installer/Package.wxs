@@ -5,6 +5,7 @@
   <Package Name="NaikAVPlayer"
            Manufacturer="NaikAVPlayer Project"
            Version="$(var.Version)"
+           ProductCode="*"
            UpgradeCode="7E9B4C2A-8F1D-4E5B-9A3C-6D2F1E8A4B70"
            Scope="perMachine"
            InstallerVersion="500"
@@ -15,11 +16,96 @@
                         Manufacturer="NaikAVPlayer Project"
                         Comments="High-performance native C++17 audio/video player (FFmpeg, SDL3, Dear ImGui)" />
 
-    <!-- Prevent downgrades; automatically upgrade older compatible versions.
-         Same-version MSI invocations enter Windows Installer Maintenance mode (Repair/Change/Remove). -->
-    <MajorUpgrade Schedule="afterInstallInitialize"
-                  DowngradeErrorMessage="A newer version of [ProductName] is already installed. Setup will now exit."
-                  AllowSameVersionUpgrades="no" />
+    <!-- Native Windows Installer upgrade/maintenance table sharing a constant UpgradeCode.
+         - Strictly older versions (< Version) are upgraded cleanly with feature migration.
+         - Same-version builds with a different ProductCode (e.g., rebuilt MSIs or legacy
+           random-ProductCode releases) are replaced cleanly to prevent duplicate entries.
+         - Strictly newer versions (> Version) are detected and blocked from downgrading. -->
+    <Upgrade Id="7E9B4C2A-8F1D-4E5B-9A3C-6D2F1E8A4B70">
+      <UpgradeVersion Minimum="0.0.0"
+                      IncludeMinimum="yes"
+                      Maximum="$(var.Version)"
+                      IncludeMaximum="no"
+                      MigrateFeatures="yes"
+                      Property="OLDER_VERSION_DETECTED" />
+      <UpgradeVersion Minimum="$(var.Version)"
+                      IncludeMinimum="yes"
+                      Maximum="$(var.Version)"
+                      IncludeMaximum="yes"
+                      MigrateFeatures="yes"
+                      Property="SAME_VERSION_DETECTED" />
+      <UpgradeVersion Minimum="$(var.Version)"
+                      IncludeMinimum="no"
+                      OnlyDetect="yes"
+                      Property="NEWER_VERSION_DETECTED" />
+    </Upgrade>
+
+    <!-- Native detection & legacy/duplicate management helper (embedded in Binary table only) -->
+    <Binary Id="NaikMsiHelperDll" SourceFile="$(var.MsiHelperDll)" />
+    <CustomAction Id="DetectExistingInstallations"
+                  BinaryRef="NaikMsiHelperDll"
+                  DllEntry="DetectExistingInstallations"
+                  Execute="immediate"
+                  Return="check" />
+    <CustomAction Id="CleanupLegacyInconsistentInstalls"
+                  BinaryRef="NaikMsiHelperDll"
+                  DllEntry="CleanupLegacyInconsistentInstalls"
+                  Execute="immediate"
+                  Return="check" />
+    <CustomAction Id="UninstallExistingInstallations"
+                  BinaryRef="NaikMsiHelperDll"
+                  DllEntry="UninstallExistingInstallations"
+                  Execute="immediate"
+                  Return="check" />
+    <CustomAction Id="PreventDowngrading"
+                  Error="A newer version of [ProductName] ([INSTALLED_VERSION]) is already installed. Setup cannot downgrade to version [ProductVersion]." />
+
+    <!-- Registry lookups for preserving custom install directories and fallback version detection -->
+    <Property Id="EXISTING_INSTALLPATH" Secure="yes">
+      <RegistrySearch Id="ExistingInstallPathSearch"
+                      Root="HKLM"
+                      Key="Software\NaikAVPlayer"
+                      Name="InstallPath"
+                      Type="raw" />
+    </Property>
+    <Property Id="REG_INSTALLED_VERSION" Secure="yes">
+      <RegistrySearch Id="ExistingRegVersionSearch"
+                      Root="HKLM"
+                      Key="Software\NaikAVPlayer"
+                      Name="Version"
+                      Type="raw" />
+    </Property>
+
+    <Property Id="EXISTING_INSTALL_DETECTED" Secure="yes" />
+    <Property Id="INSTALLED_VERSION" Secure="yes" />
+    <Property Id="INSTALL_SCENARIO" Value="NONE" Secure="yes" />
+    <Property Id="CORRUPTED_INSTALL_DETECTED" Secure="yes" />
+    <Property Id="DUPLICATE_INSTALL_COUNT" Value="0" Secure="yes" />
+    <Property Id="DUPLICATE_INSTALL_DETECTED" Secure="yes" />
+    <Property Id="ALL_EXISTING_PRODUCT_CODES" Secure="yes" />
+    <Property Id="LEGACY_INCONSISTENT_CODES" Secure="yes" />
+    <Property Id="USER_SET_INSTALLFOLDER" Secure="yes" />
+    <Property Id="INSTALL_STATUS_MSG" Secure="yes" />
+    <Property Id="NAIKAV_ACTION" Secure="yes" />
+    <Property Id="UNINSTALL_RESULT" Secure="yes" />
+    <Property Id="LEGACY_CLEANUP_RESULT" Secure="yes" />
+
+    <!-- Preserve custom INSTALLFOLDER across upgrades/reinstalls unless overridden on CLI -->
+    <SetDirectory Id="INSTALLFOLDER"
+                  Value="[EXISTING_INSTALLPATH]"
+                  Sequence="both"
+                  Condition="EXISTING_INSTALLPATH AND NOT USER_SET_INSTALLFOLDER" />
+    <SetProperty Id="ARPINSTALLLOCATION"
+                 Value="[INSTALLFOLDER]"
+                 After="CostFinalize"
+                 Sequence="execute" />
+
+    <InstallExecuteSequence>
+      <Custom Action="DetectExistingInstallations" After="AppSearch" />
+      <Custom Action="PreventDowngrading" After="DetectExistingInstallations" Condition="NEWER_VERSION_DETECTED OR INSTALL_SCENARIO = &quot;NEWER&quot;" />
+      <MigrateFeatureStates />
+      <RemoveExistingProducts After="InstallInitialize" />
+    </InstallExecuteSequence>
 
     <!-- Embed compressed CAB inside the MSI for single-file offline installation -->
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
@@ -36,7 +122,7 @@
     <WixVariable Id="WixUIDialogBmp" Value="$(var.AssetsDir)\dialog.bmp" />
     <WixVariable Id="WixUILicenseRtf" Value="$(var.AssetsDir)\License.rtf" />
 
-    <ui:WixUI Id="WixUI_FeatureTree" />
+    <UIRef Id="WixUI_NaikAVPlayer" />
 
     <!-- Installation directory layout -->
     <StandardDirectory Id="ProgramFiles64Folder">

@@ -1,0 +1,5 @@
+LIBRARY NaikMsiHelper
+EXPORTS
+    DetectExistingInstallations
+    CleanupLegacyInconsistentInstalls
+    UninstallExistingInstallations

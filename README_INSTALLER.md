@@ -109,8 +109,23 @@ Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned
 
 ## 3. Installer Architecture & Features
 
-- **Framework**: WiX Toolset v5 (`installer/Package.wxs`) with `WixUI_FeatureTree` branding (`banner.bmp`, `dialog.bmp`, `License.rtf`, `app_icon.ico`).
-- **Install Scope**: Per-machine 64-bit (`C:\Program Files\NaikAVPlayer\` by default, customizable via UI or `INSTALLFOLDER`).
+- **Framework**: WiX Toolset v5 (`installer/Package.wxs`, `installer/CustomUI.wxs`) with custom `WixUI_NaikAVPlayer` UI branding (`banner.bmp`, `dialog.bmp`, `License.rtf`, `app_icon.ico`) and an embedded native C++ helper (`NaikMsiHelper.dll`, stored solely in the MSI `Binary` table).
+- **Duplicate Prevention & Identifier Policy**:
+  - **Constant `UpgradeCode`** (`{7E9B4C2A-8F1D-4E5B-9A3C-6D2F1E8A4B70}`) across all releases.
+  - **Unique `ProductCode` and `PackageCode`** per MSI build with **strict 3-part `Major.Minor.Patch` `ProductVersion`**, avoiding Error `1638` on rebuilt same-version MSIs while ensuring `RemoveExistingProducts` (`afterInstallInitialize`) replaces same-version and older builds atomically instead of installing side-by-side duplicates.
+  - **Legacy & Duplicate Detection**: Scans both `MsiEnumRelatedProducts` and Windows Uninstall registry keys to detect previously installed copies (including legacy builds with inconsistent `UpgradeCode`s or multiple ARP entries) and consolidates them so only **one** `NaikAVPlayer` entry exists in Windows Installed Apps.
+- **Interactive Existing-Installation Dialog (`ExistingInstallDlg`)**:
+  When an existing installation is detected, Setup displays `Installed version — X.X.X`, `Installer version — Y.Y.Y`, and enables only the applicable buttons among **Upgrade**, **Repair**, **Reinstall**, **Uninstall**, and **Cancel**:
+  - **Not Installed**: Proceeds directly to fresh installation (`NaikWelcomeDlg` -> `LicenseAgreementDlg` -> `CustomizeDlg`).
+  - **Same Version Installed**: Enables **Repair**, **Reinstall**, **Uninstall**, **Cancel** (disables **Upgrade**).
+  - **Older Version Installed**: Enables **Upgrade**, **Uninstall**, **Cancel** (disables **Repair**, **Reinstall**; **Repair**/**Reinstall** also enabled if the existing installation is corrupted).
+  - **Newer Version Installed**: Blocks accidental downgrade with an explanatory message, disables **Upgrade**/**Repair**/**Reinstall**/**Uninstall**, and leaves only **Cancel** enabled.
+  - **Corrupted Installation**: Detects missing/empty/corrupted core files (`NaikAVPlayer.exe`, `installed.flag`, `SDL3.dll`, FFmpeg DLLs, bundled fonts) and enables **Repair** and **Reinstall** (`REINSTALLMODE=amus` / `vamus` or full atomic replacement).
+- **Running App, Rollback & State Preservation**:
+  - **Running Instances**: Windows Installer Restart Manager (`WixUIRMOption=UseRM` / `MsiRMFilesInUse`) detects running `NaikAVPlayer.exe` processes and offers graceful shutdown/restart.
+  - **Atomic Rollback**: `RemoveExistingProducts` runs inside the `InstallInitialize`–`InstallFinalize` transaction, automatically restoring the previous version if an upgrade fails or is canceled mid-install.
+  - **Custom `INSTALLFOLDER` Preservation**: Upgrades and reinstalls preserve the existing `InstallPath` from `HKLM\Software\NaikAVPlayer` unless explicitly overridden via `INSTALLFOLDER=...` on the command line.
+- **Install Scope**: Per-machine 64-bit (`C:\Program Files\NaikAVPlayer\` by default, customizable via UI or `INSTALLFOLDER`, recorded in `ARPINSTALLLOCATION`).
 - **Offline Self-Contained Payload**:
   - `NaikAVPlayer.exe` (statically linked `/MT` CRT, Dear ImGui, NFD, embedded icon & manifest)
   - `SDL3.dll` (SDL 3.4.0)
@@ -157,8 +172,10 @@ Get-FileHash dist\installer\NaikAVPlayer_1.0.0_x64.msi -Algorithm SHA256
 Get-Content dist\installer\NaikAVPlayer_1.0.0_x64.msi.sha256
 ```
 
-### Upgrade, Repair, and Uninstall
-- **Upgrade**: Install a newer version MSI (`NaikAVPlayer_1.0.1_x64.msi`) directly; Windows Installer `MajorUpgrade` automatically replaces the older version while preserving `%APPDATA%\NaikAVPlayer\`. Downgrades are blocked.
+### Upgrade, Repair, Reinstall, Downgrade, and Uninstall
+- **Upgrade**: Install a newer version MSI (`NaikAVPlayer_1.0.1_x64.msi`) interactively (via the **Upgrade** button) or silently (`/qn`). Windows Installer `RemoveExistingProducts` (`afterInstallInitialize`) replaces the older version atomically with full rollback protection while preserving `%APPDATA%\NaikAVPlayer\` and any custom `INSTALLFOLDER`.
+- **Reinstall / Same-Version Replacement**: Running the same MSI or a rebuilt MSI of the same version opens `ExistingInstallDlg` with **Repair**, **Reinstall**, **Uninstall**, and **Cancel**; silent `/qn` replaces the prior build without creating duplicate Installed Apps entries.
+- **Downgrade Prevention**: Running an older MSI while a newer version is installed blocks installation in both interactive UI and silent `/qn` mode (`Error 1603`).
 - **Repair**:
   ```powershell
   msiexec /fa dist\installer\NaikAVPlayer_1.0.0_x64.msi /qn /L*v repair.log

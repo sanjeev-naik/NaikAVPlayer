@@ -722,6 +722,23 @@ endif()
 setup_target_dependencies(NaikAVPlayer_colorinfo_race)
 
 # -------------------------------------------------------------
+# Windows MSI Installer Custom Action Helper (embedded in MSI Binary table only)
+# -------------------------------------------------------------
+if(TARGET_PLATFORM_WINDOWS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/installer/NaikMsiHelper.cpp")
+    add_library(NaikMsiHelper SHARED
+        installer/NaikMsiHelper.cpp
+        installer/NaikMsiHelper.def
+    )
+    target_compile_definitions(NaikMsiHelper PRIVATE UNICODE _UNICODE)
+    target_link_libraries(NaikMsiHelper PRIVATE msi advapi32 shell32 user32)
+    if(MSVC)
+        target_compile_options(NaikMsiHelper PRIVATE /W4 /WX)
+    elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_link_options(NaikMsiHelper PRIVATE -static-libgcc -static-libstdc++)
+    endif()
+endif()
+
+# -------------------------------------------------------------
 # Install Rules
 # -------------------------------------------------------------
 include(GNUInstallDirs)

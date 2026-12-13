@@ -62,6 +62,7 @@ $RepoRoot     = $PSScriptRoot
 $BuildDir     = Join-Path $RepoRoot "build-msi"
 $StagingDir   = Join-Path $RepoRoot "installer\staging"
 $WixSource    = Join-Path $RepoRoot "installer\Package.wxs"
+$WixCustomUi  = Join-Path $RepoRoot "installer\CustomUI.wxs"
 $WixAssetsDir = Join-Path $RepoRoot "installer\assets"
 $AppIconPath  = Join-Path $RepoRoot "assets\app_icon.ico"
 $LocalWixDir  = Join-Path $RepoRoot ".tools\wix"
@@ -329,6 +330,13 @@ function Inspect-BuildEnvironment {
         $msg = "WiX source definition missing: $WixSource"
         Write-Log $msg "ERROR"
         $issues.Add("$msg -> Restore installer\Package.wxs from repository.")
+    }
+    if (Test-Path $WixCustomUi) {
+        Write-Log "WiX UI definition found: $WixCustomUi" "OK"
+    } else {
+        $msg = "WiX UI definition missing: $WixCustomUi"
+        Write-Log $msg "ERROR"
+        $issues.Add("$msg -> Restore installer\CustomUI.wxs from repository.")
     }
     foreach ($reqAsset in @("banner.bmp", "dialog.bmp", "License.rtf")) {
         $p = Join-Path $WixAssetsDir $reqAsset
@@ -818,8 +826,12 @@ try {
     }
 
     $AppVersion = if (-not [string]::IsNullOrWhiteSpace($VersionOverride)) { $VersionOverride } else { $extractedVersion }
-    if ($AppVersion -notmatch '^\d+\.\d+\.\d+(?:\.\d+)?$') {
-        throw "Invalid MSI version format '$AppVersion'. Expected Major.Minor.Patch (e.g. 1.0.0)."
+    if ($AppVersion -notmatch '^(\d+)\.(\d+)\.(\d+)$') {
+        throw "Invalid MSI version format '$AppVersion'. Expected strict 3-part Major.Minor.Patch (e.g. 1.0.0) so Windows Installer Upgrade comparisons are unambiguous."
+    }
+    $vMaj = [int]$Matches[1]; $vMin = [int]$Matches[2]; $vPat = [int]$Matches[3]
+    if ($vMaj -gt 255 -or $vMin -gt 255 -or $vPat -gt 65535) {
+        throw "MSI version '$AppVersion' exceeds Windows Installer ProductVersion bounds (Major<=255, Minor<=255, Patch<=65535)."
     }
     Write-Log "Packaging Version: $AppVersion"
 
@@ -875,7 +887,7 @@ try {
             )) -Description "Running CMake configure ($cmakeGenerator)..."
         }
 
-        $targets = @("NaikAVPlayer")
+        $targets = @("NaikAVPlayer", "NaikMsiHelper")
         if ($RunTests) { $targets += "NaikAVPlayer_tests" }
 
         $buildArgs = @("--build", $BuildDir)
@@ -916,6 +928,12 @@ try {
         Write-Log ("PE mitigations verified for {0}: HighEntropyVA={1}, DynamicBase={2}, NX={3}, GuardCF={4}" -f (Split-Path $BinaryPath -Leaf), $hasHighEntropy, $hasDynamicBase, $hasNxCompat, $hasGuardCf) "OK"
     }
     Test-PeSecurityMitigations -BinaryPath $exePath -RequireCfg $true
+
+    $msiHelperDll = Join-Path $releaseBinDir "NaikMsiHelper.dll"
+    if (-not (Test-Path $msiHelperDll)) {
+        throw "Expected MSI custom action helper DLL not found at: $msiHelperDll"
+    }
+    Test-PeSecurityMitigations -BinaryPath $msiHelperDll -RequireCfg $true
 
     # Resolve & Verify Runtime Dependencies
     Write-Log "Analyzing PE import graph and collecting runtime dependencies" "STEP"
@@ -1025,16 +1043,18 @@ try {
     }
 
     if ($shouldSign) {
-        Write-Log "Signing NaikAVPlayer.exe..."
-        $signArgs = @("sign", "/fd", "SHA256")
-        if ($CertThumbprint) { $signArgs += @("/sha1", $CertThumbprint) }
-        elseif ($CertPfx) {
-            $signArgs += @("/f", $CertPfx)
-            if ($CertPassword) { $signArgs += @("/p", $CertPassword) }
+        foreach ($binToSign in @((Join-Path $StagingDir "NaikAVPlayer.exe"), $msiHelperDll)) {
+            Write-Log "Signing $(Split-Path $binToSign -Leaf)..."
+            $signArgs = @("sign", "/fd", "SHA256")
+            if ($CertThumbprint) { $signArgs += @("/sha1", $CertThumbprint) }
+            elseif ($CertPfx) {
+                $signArgs += @("/f", $CertPfx)
+                if ($CertPassword) { $signArgs += @("/p", $CertPassword) }
+            }
+            if ($TimestampUrl) { $signArgs += @("/tr", $TimestampUrl, "/td", "SHA256") }
+            $signArgs += $binToSign
+            Invoke-LoggedCommand -FilePath $signtoolExe -Arguments $signArgs
         }
-        if ($TimestampUrl) { $signArgs += @("/tr", $TimestampUrl, "/td", "SHA256") }
-        $signArgs += (Join-Path $StagingDir "NaikAVPlayer.exe")
-        Invoke-LoggedCommand -FilePath $signtoolExe -Arguments $signArgs
     }
 
     $stagedFiles = @(Get-ChildItem -Path $StagingDir -Recurse -File)
@@ -1052,7 +1072,7 @@ try {
     if (Test-Path $msiPath) { Remove-Item -Force $msiPath }
 
     Invoke-LoggedCommand -FilePath $wixExe -Arguments @(
-        "build", $WixSource,
+        "build", $WixSource, $WixCustomUi,
         "-arch", $Architecture,
         "-ext", "WixToolset.UI.wixext",
         "-sw1101",
@@ -1061,6 +1081,7 @@ try {
         "-d", "StagingDir=$StagingDir",
         "-d", "AssetsDir=$WixAssetsDir",
         "-d", "AppIconPath=$AppIconPath",
+        "-d", "MsiHelperDll=$msiHelperDll",
         "-pdb", $wixPdbPath,
         "-o", $msiPath
     ) -Description "Compiling and linking MSI package ($msiName)..."
@@ -1135,7 +1156,16 @@ try {
         $customActions.Add($caRec.GetType().InvokeMember("StringData", "GetProperty", $null, $caRec, ([object[]]@([int]1))))
     }
     $caView.GetType().InvokeMember("Close", "InvokeMethod", $null, $caView, @()) | Out-Null
-    $unexpectedCa = @($customActions | Where-Object { $_ -ne "WixUIPrintEula_X64" })
+    $allowedCa = @(
+        "WixUIPrintEula_X64",
+        "DetectExistingInstallations",
+        "CleanupLegacyInconsistentInstalls",
+        "UninstallExistingInstallations",
+        "PreventDowngrading",
+        "SetARPINSTALLLOCATION",
+        "SetINSTALLFOLDER"
+    )
+    $unexpectedCa = @($customActions | Where-Object { $allowedCa -notcontains $_ })
     if ($unexpectedCa.Count -gt 0) {
         throw "MSI CustomAction table contains unexpected entries: $($unexpectedCa -join ', ')"
     }
@@ -1144,7 +1174,7 @@ try {
     [System.Runtime.InteropServices.Marshal]::ReleaseComObject($msiDb) | Out-Null
     [System.Runtime.InteropServices.Marshal]::ReleaseComObject($installerCom) | Out-Null
 
-    $forbidden = $msiFiles | Where-Object { $_ -match '(\.pdb|\.lib|\.exp|\.ilk|ffmpeg\.exe|ffplay\.exe|ffprobe\.exe|avdevice-62\.dll|hd_test_video|test_audio|screenshot)' }
+    $forbidden = $msiFiles | Where-Object { $_ -match '(\.pdb|\.lib|\.exp|\.ilk|ffmpeg\.exe|ffplay\.exe|ffprobe\.exe|avdevice-62\.dll|NaikMsiHelper|hd_test_video|test_audio|screenshot)' }
     if ($forbidden) {
         throw "MSI File table contains prohibited development or test artifacts: $($forbidden -join ', ')"
     }
