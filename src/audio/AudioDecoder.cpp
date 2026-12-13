@@ -866,6 +866,13 @@ void AudioDecoder::decodeAndResample() {
                 m_surround3d.process(dspBuffer, outSamples);
                 m_widener.process(dspBuffer, outSamples);
                 m_balance.process(dspBuffer, outSamples);
+                {
+                    const bool wantSpectrum = m_currentDspSettings.spectrumAnalyzerEnabled ||
+                                              m_visualizerActive.load(std::memory_order_relaxed);
+                    if (m_spectrum.isEnabled() != wantSpectrum) {
+                        m_spectrum.setEnabled(wantSpectrum);
+                    }
+                }
                 m_spectrum.process(dspBuffer, outSamples);
 
                 // Final safety backstop: SpatialDownmixer/Surround3D/
@@ -1336,7 +1343,8 @@ void AudioDecoder::applyPendingDspSettings() {
 
     m_balance.setBalance(settings.balance);
 
-    m_spectrum.setEnabled(settings.spectrumAnalyzerEnabled);
+    m_spectrum.setEnabled(settings.spectrumAnalyzerEnabled ||
+                          m_visualizerActive.load(std::memory_order_relaxed));
 
     // Tracks the user's actual effective Limiter ceiling -- "effective"
     // meaning dspEnabled must also be true, since m_dsp.limiter is held at

@@ -5,6 +5,7 @@
 #include <cstring>
 #include <numeric>
 #include <imgui.h>
+#include <SDL3/SDL_filesystem.h>
 #include <iostream>
 
 PlayerUI::PlayerUI(PlayerController &controller)
@@ -22,33 +23,33 @@ void PlayerUI::init() {
   ImGuiIO &io = ImGui::GetIO();
 
   // Candidate paths to search for the bundled Noto Sans open-source fonts
-  std::string regularPaths[] = {
-      "assets/fonts/NotoSans-Regular.ttf",
-      "../assets/fonts/NotoSans-Regular.ttf",
-      "../../assets/fonts/NotoSans-Regular.ttf",
-      "./NotoSans-Regular.ttf"
+  std::vector<std::string> regularPaths;
+  std::vector<std::string> boldPaths;
+  if (const char *basePath = SDL_GetBasePath()) {
+    regularPaths.emplace_back(std::string(basePath) + "assets/fonts/NotoSans-Regular.ttf");
+    boldPaths.emplace_back(std::string(basePath) + "assets/fonts/NotoSans-Bold.ttf");
+  }
+  regularPaths.emplace_back("assets/fonts/NotoSans-Regular.ttf");
+  regularPaths.emplace_back("../assets/fonts/NotoSans-Regular.ttf");
+  regularPaths.emplace_back("../../assets/fonts/NotoSans-Regular.ttf");
+  regularPaths.emplace_back("./NotoSans-Regular.ttf");
 #ifdef __linux__
-      ,
-      "/usr/local/share/NaikAVPlayer/fonts/NotoSans-Regular.ttf",
-      "/usr/share/NaikAVPlayer/fonts/NotoSans-Regular.ttf"
+  regularPaths.emplace_back("/usr/local/share/NaikAVPlayer/fonts/NotoSans-Regular.ttf");
+  regularPaths.emplace_back("/usr/share/NaikAVPlayer/fonts/NotoSans-Regular.ttf");
 #endif
-  };
 
-  std::string boldPaths[] = {
-      "assets/fonts/NotoSans-Bold.ttf",
-      "../assets/fonts/NotoSans-Bold.ttf",
-      "../../assets/fonts/NotoSans-Bold.ttf",
-      "./NotoSans-Bold.ttf"
+  boldPaths.emplace_back("assets/fonts/NotoSans-Bold.ttf");
+  boldPaths.emplace_back("../assets/fonts/NotoSans-Bold.ttf");
+  boldPaths.emplace_back("../../assets/fonts/NotoSans-Bold.ttf");
+  boldPaths.emplace_back("./NotoSans-Bold.ttf");
 #ifdef __linux__
-      ,
-      "/usr/local/share/NaikAVPlayer/fonts/NotoSans-Bold.ttf",
-      "/usr/share/NaikAVPlayer/fonts/NotoSans-Bold.ttf"
+  boldPaths.emplace_back("/usr/local/share/NaikAVPlayer/fonts/NotoSans-Bold.ttf");
+  boldPaths.emplace_back("/usr/share/NaikAVPlayer/fonts/NotoSans-Bold.ttf");
 #endif
-  };
 
   std::string foundRegularPath = "";
   auto regularIt =
-      std::find_if(std::begin(regularPaths), std::end(regularPaths),
+      std::find_if(regularPaths.begin(), regularPaths.end(),
                    [](const std::string &path) {
                      if (FILE *f = std::fopen(path.c_str(), "rb")) {
                        std::fclose(f);
@@ -56,12 +57,12 @@ void PlayerUI::init() {
                      }
                      return false;
                    });
-  if (regularIt != std::end(regularPaths)) {
+  if (regularIt != regularPaths.end()) {
     foundRegularPath = *regularIt;
   }
 
   std::string foundBoldPath = "";
-  auto boldIt = std::find_if(std::begin(boldPaths), std::end(boldPaths),
+  auto boldIt = std::find_if(boldPaths.begin(), boldPaths.end(),
                              [](const std::string &path) {
                                if (FILE *f = std::fopen(path.c_str(), "rb")) {
                                  std::fclose(f);
@@ -69,7 +70,7 @@ void PlayerUI::init() {
                                }
                                return false;
                              });
-  if (boldIt != std::end(boldPaths)) {
+  if (boldIt != boldPaths.end()) {
     foundBoldPath = *boldIt;
   }
 
@@ -1737,9 +1738,7 @@ void PlayerUI::drawDiagnosticsHUD(int windowWidth, int windowHeight) {
 
   // Floating stats card on the top right
   float cardWidth = 340.0f;
-  float cardHeight = windowHeight - 80.0f;
-  if (cardHeight < 720.0f) cardHeight = 720.0f;
-  if (cardHeight > 1050.0f) cardHeight = 1050.0f;
+  float cardHeight = std::clamp(static_cast<float>(windowHeight) - 80.0f, 160.0f, 1050.0f);
 
   ImGui::SetNextWindowPos(ImVec2(windowWidth - cardWidth - 20.0f, 60.0f));
   ImGui::SetNextWindowSize(ImVec2(cardWidth, cardHeight));
@@ -2177,12 +2176,13 @@ void PlayerUI::drawAudioSettingsPanel(int windowWidth, int windowHeight) {
   (void)windowWidth;
 
   float panelWidth = 380.0f;
-  float panelHeight = windowHeight - 80.0f;
-  if (panelHeight < 560.0f) panelHeight = 560.0f;
-  if (panelHeight > 780.0f) panelHeight = 780.0f;
+  float maxPanelHeight = std::max(160.0f, static_cast<float>(windowHeight) - 80.0f);
+  float panelHeight = std::clamp(maxPanelHeight, 160.0f, 780.0f);
 
   ImGui::SetNextWindowPos(ImVec2(20.0f, 60.0f), ImGuiCond_FirstUseEver);
   ImGui::SetNextWindowSize(ImVec2(panelWidth, panelHeight), ImGuiCond_FirstUseEver);
+  ImGui::SetNextWindowSizeConstraints(ImVec2(panelWidth, 160.0f),
+                                      ImVec2(FLT_MAX, maxPanelHeight));
 
   if (!ImGui::Begin("Audio & Playback Control Panel", &m_showAudioSettings,
                      ImGuiWindowFlags_NoSavedSettings)) {
@@ -2429,7 +2429,11 @@ void PlayerUI::drawAudioSettingsPanel(int windowWidth, int windowHeight) {
     constexpr float kPresetButtonWidth = 108.0f;
     for (int i = 0; i < kPresetCount; ++i) {
       if (ImGui::Button(kPresets[i].label, ImVec2(kPresetButtonWidth, 0))) {
+        const bool keepAutoGenre = s.autoGenrePresetEnabled;
+        const bool keepSpectrum = s.spectrumAnalyzerEnabled;
         s = kPresets[i].make();
+        s.autoGenrePresetEnabled = keepAutoGenre;
+        s.spectrumAnalyzerEnabled = keepSpectrum;
         changed = true;
       }
       if (ImGui::IsItemHovered()) {
@@ -2594,6 +2598,13 @@ void PlayerUI::drawAudioSettingsPanel(int windowWidth, int windowHeight) {
   ImGui::BeginDisabled(!s.crossoverEnabled);
   changed |= ImGui::SliderFloat("Cutoff", &s.crossoverCutoffHz, 40.0f, 250.0f, "%.0f Hz");
   changed |= ImGui::Checkbox("Redirect Bass to Sub", &s.crossoverBassRedirectEnabled);
+  if (ImGui::IsItemHovered()) {
+    ImGui::SetTooltip(
+        "True bass management: highpasses every other channel at the\n"
+        "cutoff and sums exactly what was removed into the LFE channel,\n"
+        "instead of only tone-shaping an already-present LFE track.\n"
+        "Useful when the main/surround speakers can't reproduce bass well.");
+  }
   changed |= ImGui::SliderFloat("Sub Level", &s.crossoverLfeGainDb, -24.0f, 12.0f, "%.1f dB");
   if (ImGui::IsItemHovered()) {
     ImGui::SetTooltip("Level trim for the LFE/subwoofer channel.\n"
@@ -2601,13 +2612,6 @@ void PlayerUI::drawAudioSettingsPanel(int windowWidth, int windowHeight) {
                       "from the other speakers and has to go somewhere -- use\n"
                       "this to match the sub to the mains, or to pull back a\n"
                       "source with an unusually hot LFE track.");
-  }
-  if (ImGui::IsItemHovered()) {
-    ImGui::SetTooltip(
-        "True bass management: highpasses every other channel at the\n"
-        "cutoff and sums exactly what was removed into the LFE channel,\n"
-        "instead of only tone-shaping an already-present LFE track.\n"
-        "Useful when the main/surround speakers can't reproduce bass well.");
   }
   ImGui::EndDisabled();
 
@@ -2704,12 +2708,13 @@ void PlayerUI::drawPlaylistPanel(int windowWidth, int windowHeight) {
     return;
 
   float panelWidth = 420.0f;
-  float panelHeight = windowHeight - 80.0f;
-  if (panelHeight < 320.0f) panelHeight = 320.0f;
-  if (panelHeight > 640.0f) panelHeight = 640.0f;
+  float maxPanelHeight = std::max(160.0f, static_cast<float>(windowHeight) - 80.0f);
+  float panelHeight = std::clamp(maxPanelHeight, 160.0f, 640.0f);
 
   ImGui::SetNextWindowPos(ImVec2(windowWidth - panelWidth - 20.0f, 60.0f), ImGuiCond_FirstUseEver);
   ImGui::SetNextWindowSize(ImVec2(panelWidth, panelHeight), ImGuiCond_FirstUseEver);
+  ImGui::SetNextWindowSizeConstraints(ImVec2(panelWidth, 160.0f),
+                                      ImVec2(FLT_MAX, maxPanelHeight));
 
   // ImGuiWindowFlags_NoNav: without this, having the panel focused (e.g.
   // while browsing the list) claims io.WantCaptureKeyboard the same way the
@@ -3490,7 +3495,7 @@ void PlayerUI::drawSubtitleOverlay(int windowWidth, int windowHeight, double cur
     size_t start = 0;
     while (start < rawLine.size()) {
       size_t len = rawLine.size() - start;
-      ImVec2 sz = font->CalcTextSizeA(baseFontSize, unscaledMaxWrap, 0.0f, rawLine.c_str() + start, rawLine.c_str() + start + len);
+      ImVec2 sz = font->CalcTextSizeA(baseFontSize, FLT_MAX, 0.0f, rawLine.c_str() + start, rawLine.c_str() + start + len);
       if (sz.x <= unscaledMaxWrap) {
         lines.push_back(rawLine.substr(start));
         break;
@@ -3549,7 +3554,7 @@ void PlayerUI::drawSubtitleOverlay(int windowWidth, int windowHeight, double cur
 
   // Bottom margin: 4% of video height
   float bottomMargin = std::max(14.0f, videoH * 0.040f);
-  float dockTop = static_cast<float>(windowHeight) - 86.0f;
+  float dockTop = static_cast<float>(windowHeight) - 105.0f;
 
   float posY = (videoY + videoH) - boxH - bottomMargin;
   // If controls dock is visible and overlaps with subtitle, lift subtitle slightly above dock
@@ -3683,8 +3688,10 @@ void PlayerUI::cycleAudioTrack() {
 
     if (it != tracks.end() && (it + 1) != tracks.end()) {
       nextTrack = (it + 1)->isExternal ? -2 : (it + 1)->id;
+    } else if (it == tracks.end()) {
+      nextTrack = tracks[0].isExternal ? -2 : tracks[0].id;
     } else {
-      nextTrack = tracks[0].id; // Loop back to first track
+      nextTrack = -1; // Cycle back to Off after the last available track
     }
   }
 

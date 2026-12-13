@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(NaikAVPlayer C CXX)
+project(NaikAVPlayer VERSION 1.0.0 LANGUAGES C CXX)
 
 # Enforce C++17 standard
 set(CMAKE_CXX_STANDARD 17)
@@ -202,6 +202,9 @@ set(SDL_POWER OFF CACHE BOOL "" FORCE)
 set(SDL_HIDAPI OFF CACHE BOOL "" FORCE)
 set(SDL_LOCALE OFF CACHE BOOL "" FORCE)
 set(SDL_MISC OFF CACHE BOOL "" FORCE)
+set(SDL_CAMERA OFF CACHE BOOL "" FORCE)
+set(SDL_TRAY OFF CACHE BOOL "" FORCE)
+set(SDL_DIALOG OFF CACHE BOOL "" FORCE)
 set(SDL_X11_XSCRNSAVER OFF CACHE BOOL "" FORCE)
 
 message(STATUS "Fetching SDL3...")
@@ -240,7 +243,6 @@ add_library(imgui STATIC
     ${imgui_SOURCE_DIR}/imgui_draw.cpp
     ${imgui_SOURCE_DIR}/imgui_widgets.cpp
     ${imgui_SOURCE_DIR}/imgui_tables.cpp
-    ${imgui_SOURCE_DIR}/imgui_demo.cpp
     ${imgui_SOURCE_DIR}/backends/imgui_impl_sdl3.cpp
     ${imgui_SOURCE_DIR}/backends/imgui_impl_sdlrenderer3.cpp
 )
@@ -718,6 +720,23 @@ if(TARGET_PLATFORM_WINDOWS AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 
 setup_target_dependencies(NaikAVPlayer_colorinfo_race)
+
+# -------------------------------------------------------------
+# Windows MSI Installer Custom Action Helper (embedded in MSI Binary table only)
+# -------------------------------------------------------------
+if(TARGET_PLATFORM_WINDOWS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/installer/NaikMsiHelper.cpp")
+    add_library(NaikMsiHelper SHARED
+        installer/NaikMsiHelper.cpp
+        installer/NaikMsiHelper.def
+    )
+    target_compile_definitions(NaikMsiHelper PRIVATE UNICODE _UNICODE)
+    target_link_libraries(NaikMsiHelper PRIVATE msi advapi32 shell32 user32)
+    if(MSVC)
+        target_compile_options(NaikMsiHelper PRIVATE /W4 /WX)
+    elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_link_options(NaikMsiHelper PRIVATE -static-libgcc -static-libstdc++)
+    endif()
+endif()
 
 # -------------------------------------------------------------
 # Install Rules

@@ -125,6 +125,7 @@ void VideoDecoder::readStreamHdrMetadata() {
 }
 
 bool VideoDecoder::init() {
+  resetLastFrameColorInfo();
   readStreamHdrMetadata();
   computeFrameBudget();
   AVCodecContext *codecCtx = nullptr;
@@ -329,6 +330,53 @@ void VideoDecoder::flush() {
   // A seek is followed by a catch-up burst whose timings say nothing
   // about steady-state playback, so the scale starts over.
   m_adaptiveScale.reset();
+  resetLastFrameColorInfo();
+}
+
+void VideoDecoder::resetLastFrameColorInfo() {
+  m_hasLastFrameColorInfo = false;
+  m_lastFrameColorspace = AVCOL_SPC_UNSPECIFIED;
+  m_lastFrameColorPrimaries = AVCOL_PRI_UNSPECIFIED;
+  m_lastFrameColorTrc = AVCOL_TRC_UNSPECIFIED;
+  m_lastFrameColorRange = AVCOL_RANGE_UNSPECIFIED;
+  m_lastFramePixelFormat = AV_PIX_FMT_NONE;
+  m_lastFrameHasMasteringMetadata = false;
+  m_lastFrameHasHdrPlus = false;
+  m_lastFrameHasDovi = false;
+}
+
+void VideoDecoder::captureFrameColorMetadata(const AVFrame *frame) {
+  if (!frame || frame->width <= 0) {
+    return;
+  }
+  m_hasLastFrameColorInfo = true;
+  m_lastFrameColorspace = frame->colorspace;
+  m_lastFrameColorPrimaries = frame->color_primaries;
+  m_lastFrameColorTrc = frame->color_trc;
+  m_lastFrameColorRange = frame->color_range;
+  m_lastFramePixelFormat = static_cast<AVPixelFormat>(frame->format);
+  m_lastFrameHasMasteringMetadata = false;
+  m_lastFrameHasHdrPlus = false;
+  m_lastFrameHasDovi = false;
+  for (int i = 0; i < frame->nb_side_data; ++i) {
+    const AVFrameSideData *sd = frame->side_data[i];
+    if (!sd) {
+      continue;
+    }
+#if NAIKAV_HAVE_HDR10PLUS
+    if (sd->type == AV_FRAME_DATA_DYNAMIC_HDR_PLUS) {
+      m_lastFrameHasHdrPlus = true;
+    } else
+#endif
+#if NAIKAV_HAVE_DOVI_METADATA
+    if (sd->type == AV_FRAME_DATA_DOVI_METADATA) {
+      m_lastFrameHasDovi = true;
+    } else
+#endif
+    if (sd->type == AV_FRAME_DATA_MASTERING_DISPLAY_METADATA) {
+      m_lastFrameHasMasteringMetadata = true;
+    }
+  }
 }
 
 bool VideoDecoder::decodeNextFrame() {
@@ -396,6 +444,7 @@ bool VideoDecoder::decodeNextFrame() {
         m_currentFramePts.store(
             (m_decodedFrame->pkt_dts - m_startTime) * av_q2d(m_timeBase), std::memory_order_relaxed);
       }
+      captureFrameColorMetadata(m_decodedFrame);
       return true;
     }
 
@@ -1156,6 +1205,8 @@ bool VideoDecoder::convertFrame(ResolutionOption option,
     return false;
   }
 
+  captureFrameColorMetadata(m_decodedFrame);
+
   AVFrame *srcFrame = m_decodedFrame;
   AVFrame *tempCpuFrame = nullptr;
 
@@ -1600,18 +1651,27 @@ ColorPipelineInfo VideoDecoder::getColorInfo() const {
     trc = m_decodedFrame->color_trc;
     cr = m_decodedFrame->color_range;
     pixFmt = static_cast<AVPixelFormat>(m_decodedFrame->format);
-  } else if (m_codecCtx) {
-    cs = m_codecCtx->colorspace;
-    cp = m_codecCtx->color_primaries;
-    trc = m_codecCtx->color_trc;
-    cr = m_codecCtx->color_range;
-    pixFmt = m_codecCtx->pix_fmt;
-  } else if (m_codecParams) {
-    cs = m_codecParams->color_space;
-    cp = m_codecParams->color_primaries;
-    trc = m_codecParams->color_trc;
-    cr = m_codecParams->color_range;
-    pixFmt = static_cast<AVPixelFormat>(m_codecParams->format);
+  } else {
+    if (m_codecCtx) {
+      cs = m_codecCtx->colorspace;
+      cp = m_codecCtx->color_primaries;
+      trc = m_codecCtx->color_trc;
+      cr = m_codecCtx->color_range;
+      pixFmt = m_codecCtx->pix_fmt;
+    } else if (m_codecParams) {
+      cs = m_codecParams->color_space;
+      cp = m_codecParams->color_primaries;
+      trc = m_codecParams->color_trc;
+      cr = m_codecParams->color_range;
+      pixFmt = static_cast<AVPixelFormat>(m_codecParams->format);
+    }
+    if (m_hasLastFrameColorInfo) {
+      if (m_lastFrameColorspace != AVCOL_SPC_UNSPECIFIED) cs = m_lastFrameColorspace;
+      if (m_lastFrameColorPrimaries != AVCOL_PRI_UNSPECIFIED) cp = m_lastFrameColorPrimaries;
+      if (m_lastFrameColorTrc != AVCOL_TRC_UNSPECIFIED) trc = m_lastFrameColorTrc;
+      if (m_lastFrameColorRange != AVCOL_RANGE_UNSPECIFIED) cr = m_lastFrameColorRange;
+      if (m_lastFramePixelFormat != AV_PIX_FMT_NONE) pixFmt = m_lastFramePixelFormat;
+    }
   }
 
   if (m_allocatedFormat != AV_PIX_FMT_NONE) {
@@ -1691,7 +1751,7 @@ ColorPipelineInfo VideoDecoder::getColorInfo() const {
     info.hdrType = "HLG";
   }
 
-  if (m_decodedFrame) {
+  if (m_decodedFrame && m_decodedFrame->width > 0) {
     for (int i = 0; i < m_decodedFrame->nb_side_data; i++) {
       const AVFrameSideData *sd = m_decodedFrame->side_data[i];
       if (!sd)
@@ -1716,6 +1776,17 @@ ColorPipelineInfo VideoDecoder::getColorInfo() const {
         info.isHDR = true;
         info.hdrType = "HDR10";
       }
+    }
+  } else if (m_hasLastFrameColorInfo) {
+    if (m_lastFrameHasDovi) {
+      info.isHDR = true;
+      info.hdrType = "Dolby Vision";
+    } else if (m_lastFrameHasHdrPlus) {
+      info.isHDR = true;
+      info.hdrType = "HDR10+";
+    } else if (m_lastFrameHasMasteringMetadata && !info.isHDR) {
+      info.isHDR = true;
+      info.hdrType = "HDR10";
     }
   }
 

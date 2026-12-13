@@ -2,6 +2,7 @@
 
 #include "audio/dsp/LoudnessMeter.hpp"
 #include "core/FFmpegCompat.hpp"
+#include "core/LocalPathGuard.hpp"
 
 extern "C" {
 #include <libavformat/avformat.h>
@@ -37,9 +38,13 @@ namespace naikav::dsp {
 inline double prescanIntegratedLufs(const std::string& filePath, int audioStreamIndex = -1) {
     constexpr double kFailureSentinel = -120.0;
 
+    if (!naikav::core::isLocalMediaPathAllowed(filePath)) {
+        return kFailureSentinel;
+    }
+
     AVFormatContext* fmtCtx = nullptr;
     AVDictionary* options = nullptr;
-    av_dict_set(&options, "protocol_whitelist", "file,pipe", 0);
+    av_dict_set(&options, "protocol_whitelist", "file", 0);
     int openRet = avformat_open_input(&fmtCtx, filePath.c_str(), nullptr, &options);
     av_dict_free(&options);
     if (openRet < 0 || !fmtCtx) {

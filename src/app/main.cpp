@@ -1,4 +1,5 @@
 #define SDL_MAIN_HANDLED
+#include "core/LocalPathGuard.hpp"
 #include "player/PlayerController.hpp"
 #include "playlist/MediaFileFilter.hpp"
 #include "ui/PlayerUI.hpp"
@@ -16,7 +17,11 @@
 // Cross-platform native file dialog via Native File Dialog Extended (NFD)
 #include <SDL3/SDL_properties.h>
 #include <nfd.hpp>
+#include <algorithm>
+#include <cctype>
 #include <csignal>
+#include <cstring>
+#include <filesystem>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -73,6 +78,24 @@ static void attachParentConsole() {
     }
     if (freopen_s(&dummy, "CONOUT$", "w", stderr) == 0) {
       std::cerr.clear();
+    }
+  }
+}
+
+// Removes the current working directory from the Windows DLL search path and
+// restricts dynamic loads to the application directory and System32. Must run
+// before SDL/NFD initialization or SetCurrentDirectoryW(%APPDATA%).
+static void hardenWindowsDllSearchOrder() {
+  SetDllDirectoryW(L"");
+  HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
+  if (kernel32) {
+    using SetDefaultDllDirectoriesFn = BOOL(WINAPI *)(DWORD);
+    FARPROC rawProc = GetProcAddress(kernel32, "SetDefaultDllDirectories");
+    if (rawProc) {
+      SetDefaultDllDirectoriesFn setDefaultDllDirs = nullptr;
+      std::memcpy(&setDefaultDllDirs, &rawProc, sizeof(setDefaultDllDirs));
+      constexpr DWORD kSearchAppAndSystem = 0x00000200u | 0x00000800u; // LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32
+      setDefaultDllDirs(kSearchAppAndSystem);
     }
   }
 }
@@ -311,6 +334,7 @@ static SDL_Colorspace getSDLColorspace(const AVFrame *frame) {
 
 int main(int argc, char *argv[]) {
 #ifdef _WIN32
+  hardenWindowsDllSearchOrder();
   // Scanned here, ahead of everything else, rather than in the main
   // argument loop further down: SDL/window/renderer/NFD initialization all
   // log before that loop is reached, and those messages are exactly the
@@ -338,6 +362,78 @@ int main(int argc, char *argv[]) {
     return -1;
   }
 
+  // Parse command line arguments early so relative media paths can be resolved
+  // against the caller's working directory before installed mode switches CWD
+  // to the per-user AppData folder.
+  bool metricsEnabled = false;
+  std::string mediaPath = "";
+  for (int i = 1; i < argc; ++i) {
+    std::string arg = argv[i];
+    if (arg == "--metrics") {
+      metricsEnabled = true;
+    } else if (arg == "--console") {
+      // Already consumed before SDL initialization above (Windows only).
+      // Still matched here so it is never mistaken for the media path by
+      // the branch below -- and so it is accepted, not treated as a
+      // filename, on non-Windows builds where it does nothing.
+      continue;
+    } else if (mediaPath.empty()) {
+      mediaPath = arg;
+    }
+  }
+
+#ifdef _WIN32
+  if (!mediaPath.empty() && !naikav::core::isNetworkOrRemotePath(mediaPath)) {
+    std::error_code ec;
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, mediaPath.c_str(), -1, nullptr, 0);
+    if (wlen > 0) {
+      std::wstring wmedia(static_cast<size_t>(wlen - 1), L'\0');
+      MultiByteToWideChar(CP_UTF8, 0, mediaPath.c_str(), -1, &wmedia[0], wlen);
+      std::filesystem::path absMedia = std::filesystem::absolute(std::filesystem::path(wmedia), ec);
+      if (!ec && !absMedia.empty()) {
+        std::wstring wabs = absMedia.wstring();
+        int u8len = WideCharToMultiByte(CP_UTF8, 0, wabs.c_str(), -1, nullptr, 0, nullptr, nullptr);
+        if (u8len > 0) {
+          std::string u8abs(static_cast<size_t>(u8len - 1), '\0');
+          WideCharToMultiByte(CP_UTF8, 0, wabs.c_str(), -1, &u8abs[0], u8len, nullptr, nullptr);
+          mediaPath = std::move(u8abs);
+        }
+      }
+    }
+  }
+
+  // When running as an installed Windows build (detected via installed.flag next
+  // to the executable or living under Program Files), store writable user state
+  // (player_settings.txt, playlist.m3u8, imgui.ini, screenshots/) in
+  // %APPDATA%\NaikAVPlayer so non-admin users can persist settings cleanly.
+  if (const char *basePath = SDL_GetBasePath()) {
+    std::string baseDir(basePath);
+    std::string flagPath = baseDir + "installed.flag";
+    std::error_code ec;
+    bool isInstalled = std::filesystem::exists(flagPath, ec);
+    if (!isInstalled) {
+      std::string lowerBase = baseDir;
+      std::transform(lowerBase.begin(), lowerBase.end(), lowerBase.begin(),
+                     [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+      if (lowerBase.find("\\program files") != std::string::npos ||
+          lowerBase.find("/program files") != std::string::npos) {
+        isInstalled = true;
+      }
+    }
+    if (isInstalled) {
+      if (char *prefPath = SDL_GetPrefPath(nullptr, "NaikAVPlayer")) {
+        int wlen = MultiByteToWideChar(CP_UTF8, 0, prefPath, -1, nullptr, 0);
+        if (wlen > 0) {
+          std::wstring wpref(static_cast<size_t>(wlen - 1), L'\0');
+          MultiByteToWideChar(CP_UTF8, 0, prefPath, -1, &wpref[0], wlen);
+          SetCurrentDirectoryW(wpref.c_str());
+        }
+        SDL_free(prefPath);
+      }
+    }
+  }
+#endif
+
   // Create the application window.
   //
   // 1024x576 (still 16:9) rather than 960x540: the controls dock caps its
@@ -363,8 +459,14 @@ int main(int argc, char *argv[]) {
   SDL_SetWindowMinimumSize(window, 960, 540);
 
   // Set the application window icon
-  std::string iconPaths[] = {"assets/app_icon.bmp", "../assets/app_icon.bmp",
-                             "../../assets/app_icon.bmp", "./app_icon.bmp"};
+  std::vector<std::string> iconPaths;
+  if (const char *basePath = SDL_GetBasePath()) {
+    iconPaths.emplace_back(std::string(basePath) + "assets/app_icon.bmp");
+  }
+  iconPaths.emplace_back("assets/app_icon.bmp");
+  iconPaths.emplace_back("../assets/app_icon.bmp");
+  iconPaths.emplace_back("../../assets/app_icon.bmp");
+  iconPaths.emplace_back("./app_icon.bmp");
   SDL_Surface *iconSurface = nullptr;
   for (const auto &path : iconPaths) {
     iconSurface = SDL_LoadBMP(path.c_str());
@@ -399,6 +501,7 @@ int main(int argc, char *argv[]) {
 
   // Bind ImGui to SDL3 and SDL_Renderer
   ImGui_ImplSDL3_InitForSDLRenderer(window, renderer);
+  ImGui::GetPlatformIO().Platform_OpenInShellFn = nullptr;
   ImGui_ImplSDLRenderer3_Init(renderer);
 
   // Initialize player modules
@@ -423,24 +526,7 @@ int main(int argc, char *argv[]) {
   // Enable drag and drop events
   SDL_SetEventEnabled(SDL_EVENT_DROP_FILE, true);
 
-  // Parse command line arguments
-  bool metricsEnabled = false;
-  std::string mediaPath = "";
-  for (int i = 1; i < argc; ++i) {
-    std::string arg = argv[i];
-    if (arg == "--metrics") {
-      metricsEnabled = true;
-    } else if (arg == "--console") {
-      // Already consumed before SDL initialization above (Windows only).
-      // Still matched here so it is never mistaken for the media path by
-      // the branch below -- and so it is accepted, not treated as a
-      // filename, on non-Windows builds where it does nothing.
-      continue;
-    } else if (mediaPath.empty()) {
-      mediaPath = arg;
-    }
-  }
-
+  // Apply CLI flags and open initial media if supplied above.
   if (metricsEnabled) {
     controller.getPipelineMetrics().setProfilingEnabled(true);
     playerUI.setDiagnosticsVisible(true);
@@ -548,7 +634,8 @@ int main(int argc, char *argv[]) {
           if (controller.getState() == PlayerState::PLAYING) {
             controller.pause();
           } else if (controller.getState() == PlayerState::PAUSED ||
-                     controller.getState() == PlayerState::OPENED) {
+                     controller.getState() == PlayerState::OPENED ||
+                     controller.getState() == PlayerState::ENDED) {
             controller.play();
           }
           break;

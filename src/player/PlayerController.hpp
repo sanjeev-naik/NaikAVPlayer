@@ -614,6 +614,12 @@ public:
         std::lock_guard<std::mutex> lock(m_audioDecoderMutex);
         return (m_hasAudio && m_audioDecoder) ? m_audioDecoder->getWaveformSamples() : std::vector<float>{};
     }
+    void setAudioVisualizerActive(bool active) {
+        std::lock_guard<std::mutex> lock(m_audioDecoderMutex);
+        if (m_audioDecoder) {
+            m_audioDecoder->setVisualizerActive(active);
+        }
+    }
     static int getSpectrumNumBins() { return AudioDecoder::getSpectrumNumBins(); }
     double getSpectrumBinFrequencyHz(int bin) const {
         std::lock_guard<std::mutex> lock(m_audioDecoderMutex);

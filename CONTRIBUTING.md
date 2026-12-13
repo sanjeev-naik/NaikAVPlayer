@@ -62,47 +62,56 @@ NaikAVPlayer/
 │   ├── ISSUE_TEMPLATE/      # Issue templates (bug report, features, performance)
 │   ├── PULL_REQUEST_TEMPLATE.md
 │   └── COMMIT_MESSAGE_GUIDELINES.md
-├── assets/                  # Media files, fonts, and screenshots
+├── assets/                  # Media files, fonts, icons, and screenshots
 │   ├── fonts/               # Bundled open-source typography (Noto Sans)
-│   └── app_icon.png         # Project launcher icon
+│   ├── app_icon.bmp         # SDL window icon (BMP)
+│   ├── app_icon.ico         # Windows executable/installer icon (ICO)
+│   └── app_icon.png         # Project launcher icon (PNG)
 ├── build/                   # Recommended directory for CMake builds (ignored by git)
+├── installer/               # WiX v5 MSI installer configuration and UI assets
+│   ├── assets/              # Banner, dialog bitmaps, and License.rtf
+│   └── Package.wxs          # WiX v5 MSI package definition
+├── licenses/                # Project and third-party license notices
 ├── src/                     # Source files, grouped by function
 │   ├── app/                 # Process entry point and Windows resources
 │   │   ├── main.cpp         # Application entry point & render loop
-│   │   ├── resource.rc      # Version info + manifest resource
+│   │   ├── resource.rc      # Icon + version info + manifest resource
 │   │   └── app.manifest     # Win32 application manifest
 │   ├── core/                # Shared primitives (no libav*/SDL dependency)
 │   │   ├── ThreadSafeQueue.hpp # Bounded thread-safe queue template
 │   │   ├── MetricRing.hpp      # Fixed-size ring for rolling metric samples
-│   │   └── PipelineMetrics.hpp # Aggregated per-stage pipeline counters
+│   │   ├── PipelineMetrics.hpp # Aggregated per-stage pipeline counters
+│   │   └── FFmpegCompat.hpp    # FFmpeg version compatibility shims (4.4 - 8.x)
 │   ├── media/
 │   │   └── Demuxer.cpp      # FFmpeg container packet parser
 │   ├── video/
-│   │   └── VideoDecoder.cpp # Video decoding (with HW-accelerated fallback)
+│   │   ├── VideoDecoder.cpp # Video decoding (with HW-accelerated fallback)
+│   │   ├── ToneMapper.hpp   # BT.2390 HDR -> SDR tone mapping (AVX2 + baseline)
+│   │   ├── ColorAdjust.hpp  # Picture & white-balance color adjustment
+│   │   └── FrameExporter.hpp # Lossless PNG frame screenshot export
 │   ├── audio/
 │   │   ├── AudioDecoder.cpp # Audio decode/resample (libsoxr), DSP chain +
 │   │   │                    # loudness normalization, clock tracking, dither
 │   │   └── dsp/             # Header-only audio DSP module (no libav*/SDL
-│   │       │                # dependency of its own -- pure signal processing)
-│   │       ├── Biquad.hpp             # RBJ cookbook biquad (peaking/LP/HP)
-│   │       ├── ParametricEQ.hpp       # 5-band EQ built from Biquad
-│   │       ├── Compressor.hpp         # Soft-knee, linked-multichannel compressor
-│   │       ├── Limiter.hpp            # Fast-attack limiter + hard-ceiling backstop
-│   │       ├── Crossover.hpp          # Linkwitz-Riley LFE bass crossover
-│   │       ├── DspChain.hpp           # Orchestrates EQ->Compressor->Limiter->Crossover
-│   │       ├── LoudnessMeter.hpp      # EBU R128 metering via libavfilter's ebur128
-│   │       ├── LoudnessNormalizer.hpp # Smoothed gain correction toward a target LUFS
-│   │       └── AudioDspSettings.hpp   # Serializable settings struct + presets
+│   │                        # dependency of its own -- pure signal processing)
 │   ├── player/
 │   │   └── PlayerController.cpp # Media state machine & sync coordinator
+│   ├── playlist/            # Header-only playlist queue, filter & M3U8 I/O
+│   ├── subtitle/
+│   │   └── SubtitleDecoder.cpp # Internal & external subtitle decoding/sync
 │   └── ui/
 │       └── PlayerUI.cpp     # Dear ImGui overlay rendering & HUD controls
-├── tests/                   # Test suite files
-│   ├── tests.cpp            # Test cases, custom mocks, and assertion runner
-│   └── lsan.supp            # LeakSanitizer suppression list
+├── tests/                   # Test suite, benchmarks, repro harnesses & suppressions
+│   ├── tests.cpp            # Unit/integration test suite and mock SDL runner
+│   ├── lsan.supp            # LeakSanitizer suppression list
+│   └── tsan.supp            # ThreadSanitizer suppression list
 ├── CMakeLists.txt           # Main CMake build definition
+├── generate_msi.bat         # Windows MSI installer menu & CLI wrapper
+├── generate_msi.ps1         # Automated Windows Release build & MSI packager
+├── help.md                  # Detailed build, architecture, metrics & troubleshooting guide
 ├── LICENSE                  # Open-source license terms
-└── README.md                # Project documentation and KPIs
+├── README.md                # Project documentation and architecture overview
+└── README_INSTALLER.md      # Windows MSI build, deployment & troubleshooting guide
 ```
 
 ---
@@ -213,7 +222,7 @@ We maintain a strict quality target of **100% code coverage** on all core playba
 
 ## Documentation Requirements
 
-- **API Documentation**: Document all public class methods in their header files (`.h`) explaining parameters, return values, thread-safety guarantees, and exceptional behaviors.
+- **API Documentation**: Document all public class methods in their header files (`.hpp`) explaining parameters, return values, thread-safety guarantees, and exceptional behaviors.
 - **Comments**: Write self-documenting code. Use comments only to explain *why* something is done (e.g., complex FFmpeg configurations, clock sync calculations), not *what* the code does.
 - **README Updates**: If your feature introduces user-facing controls, HUD elements, or configuration changes, update the `README.md` to reflect this.
 

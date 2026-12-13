@@ -1,0 +1,219 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+
+  <Fragment>
+    <UI Id="WixUI_NaikAVPlayer">
+      <TextStyle Id="WixUI_Font_Normal" FaceName="Tahoma" Size="8" />
+      <TextStyle Id="WixUI_Font_Bigger" FaceName="Tahoma" Size="12" Bold="yes" />
+      <TextStyle Id="WixUI_Font_Title" FaceName="Tahoma" Size="9" Bold="yes" />
+
+      <Property Id="DefaultUIFont" Value="WixUI_Font_Normal" />
+      <Property Id="WixUI_Mode" Value="FeatureTree" />
+
+      <!-- Shared WixToolset.UI.wixext dialogs -->
+      <DialogRef Id="BrowseDlg" />
+      <DialogRef Id="DiskCostDlg" />
+      <DialogRef Id="ErrorDlg" />
+      <DialogRef Id="FatalError" />
+      <DialogRef Id="FilesInUse" />
+      <DialogRef Id="MsiRMFilesInUse" />
+      <DialogRef Id="PrepareDlg" />
+      <DialogRef Id="ProgressDlg" />
+      <DialogRef Id="ResumeDlg" />
+      <DialogRef Id="UserExit" />
+      <DialogRef Id="WaitForCostingDlg" />
+      <DialogRef Id="OutOfDiskDlg" />
+      <DialogRef Id="OutOfRbDiskDlg" />
+      <DialogRef Id="CancelDlg" />
+
+      <DialogRef Id="LicenseAgreementDlg" />
+      <DialogRef Id="CustomizeDlg" />
+      <DialogRef Id="VerifyReadyDlg" />
+      <DialogRef Id="ExitDialog" />
+
+      <!-- Fresh Install Welcome Dialog (only shown when no existing installation is present) -->
+      <Dialog Id="NaikWelcomeDlg" Width="370" Height="270" Title="[ProductName] Setup">
+        <Control Id="Bitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="234" TabSkip="no" Text="WixUI_Bmp_Dialog" />
+        <Control Id="Title" Type="Text" X="135" Y="20" Width="220" Height="60" Transparent="yes" NoPrefix="yes" Text="{\WixUI_Font_Bigger}Welcome to the [ProductName] Setup Wizard" />
+        <Control Id="Description" Type="Text" X="135" Y="80" Width="220" Height="140" Transparent="yes" NoPrefix="yes" Text="The Setup Wizard will install [ProductName] ([ProductVersion]) on your computer. Click Next to continue or Cancel to exit the Setup Wizard." />
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Back" Type="PushButton" X="180" Y="243" Width="56" Height="17" Disabled="yes" Text="&amp;Back" />
+        <Control Id="Next" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Text="&amp;Next">
+          <Publish Event="NewDialog" Value="LicenseAgreementDlg" Condition="NOT Installed" />
+          <Publish Event="NewDialog" Value="VerifyReadyDlg" Condition="Installed AND PATCH" />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="Cancel">
+          <Publish Event="SpawnDialog" Value="CancelDlg" Condition="1" />
+        </Control>
+      </Dialog>
+
+      <!-- Existing Installation Detection & Management Dialog -->
+      <Dialog Id="ExistingInstallDlg" Width="370" Height="270" Title="[ProductName] Setup">
+        <Control Id="BannerBitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="44" TabSkip="no" Text="WixUI_Bmp_Banner" />
+        <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
+        <Control Id="Title" Type="Text" X="15" Y="6" Width="280" Height="15" Transparent="yes" NoPrefix="yes" Text="{\WixUI_Font_Title}Existing Installation Detected" />
+        <Control Id="Description" Type="Text" X="25" Y="23" Width="310" Height="15" Transparent="yes" NoPrefix="yes" Text="Choose an action for your existing [ProductName] installation." />
+
+        <Control Id="Headline" Type="Text" X="20" Y="56" Width="330" Height="16" NoPrefix="yes" Text="{\WixUI_Font_Title}NaikAVPlayer is already installed on this computer." />
+        <Control Id="InstalledVersionText" Type="Text" X="28" Y="78" Width="320" Height="14" NoPrefix="yes" Text="- Installed version &#x2014; [INSTALLED_VERSION]" />
+        <Control Id="InstallerVersionText" Type="Text" X="28" Y="94" Width="320" Height="14" NoPrefix="yes" Text="- Installer version &#x2014; [ProductVersion]" />
+
+        <Control Id="StatusMessage" Type="Text" X="20" Y="116" Width="330" Height="42" NoPrefix="yes" Text="[INSTALL_STATUS_MSG]" />
+
+        <Control Id="UpgradeButton" Type="PushButton" X="20" Y="170" Width="78" Height="22" Text="&amp;Upgrade"
+                 EnableCondition="INSTALL_SCENARIO = &quot;OLDER&quot;"
+                 DisableCondition="INSTALL_SCENARIO &lt;&gt; &quot;OLDER&quot;">
+          <Publish Property="NAIKAV_ACTION" Value="UPGRADE" Order="1" Condition="1" />
+          <Publish Property="WixUI_InstallMode" Value="Update" Order="2" Condition="1" />
+          <Publish Event="NewDialog" Value="ConfirmActionDlg" Order="3" Condition="1" />
+        </Control>
+
+        <Control Id="RepairButton" Type="PushButton" X="104" Y="170" Width="78" Height="22" Text="Re&amp;pair"
+                 EnableCondition="(INSTALL_SCENARIO = &quot;SAME&quot; OR CORRUPTED_INSTALL_DETECTED = &quot;1&quot;) AND INSTALL_SCENARIO &lt;&gt; &quot;NEWER&quot;"
+                 DisableCondition="INSTALL_SCENARIO = &quot;NEWER&quot; OR (INSTALL_SCENARIO &lt;&gt; &quot;SAME&quot; AND CORRUPTED_INSTALL_DETECTED &lt;&gt; &quot;1&quot;)">
+          <Publish Property="NAIKAV_ACTION" Value="REPAIR" Order="1" Condition="1" />
+          <Publish Property="WixUI_InstallMode" Value="Repair" Order="2" Condition="1" />
+          <Publish Event="NewDialog" Value="ConfirmActionDlg" Order="3" Condition="1" />
+        </Control>
+
+        <Control Id="ReinstallButton" Type="PushButton" X="188" Y="170" Width="78" Height="22" Text="Re&amp;install"
+                 EnableCondition="(INSTALL_SCENARIO = &quot;SAME&quot; OR CORRUPTED_INSTALL_DETECTED = &quot;1&quot;) AND INSTALL_SCENARIO &lt;&gt; &quot;NEWER&quot;"
+                 DisableCondition="INSTALL_SCENARIO = &quot;NEWER&quot; OR (INSTALL_SCENARIO &lt;&gt; &quot;SAME&quot; AND CORRUPTED_INSTALL_DETECTED &lt;&gt; &quot;1&quot;)">
+          <Publish Property="NAIKAV_ACTION" Value="REINSTALL" Order="1" Condition="1" />
+          <Publish Property="WixUI_InstallMode" Value="Repair" Order="2" Condition="1" />
+          <Publish Event="NewDialog" Value="ConfirmActionDlg" Order="3" Condition="1" />
+        </Control>
+
+        <Control Id="UninstallButton" Type="PushButton" X="272" Y="170" Width="78" Height="22" Text="Uni&amp;nstall"
+                 EnableCondition="INSTALL_SCENARIO &lt;&gt; &quot;NEWER&quot;"
+                 DisableCondition="INSTALL_SCENARIO = &quot;NEWER&quot;">
+          <Publish Property="NAIKAV_ACTION" Value="UNINSTALL" Order="1" Condition="1" />
+          <Publish Property="WixUI_InstallMode" Value="Remove" Order="2" Condition="1" />
+          <Publish Event="NewDialog" Value="ConfirmActionDlg" Order="3" Condition="1" />
+        </Control>
+
+        <Control Id="SettingsHint" Type="Text" X="20" Y="204" Width="330" Height="20" NoPrefix="yes" Text="User settings, playlists, and screenshots in %APPDATA%\NaikAVPlayer are preserved." />
+
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="CancelButton" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="Cancel">
+          <Publish Event="EndDialog" Value="Exit" Order="1" Condition="INSTALL_SCENARIO = &quot;NEWER&quot;" />
+          <Publish Event="SpawnDialog" Value="CancelDlg" Order="1" Condition="INSTALL_SCENARIO &lt;&gt; &quot;NEWER&quot;" />
+        </Control>
+      </Dialog>
+
+      <!-- Dedicated Confirmation Dialog for Upgrade / Repair / Reinstall / Uninstall -->
+      <Dialog Id="ConfirmActionDlg" Width="370" Height="270" Title="[ProductName] Setup">
+        <Control Id="BannerBitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="44" TabSkip="no" Text="WixUI_Bmp_Banner" />
+        <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
+
+        <Control Id="UpgradeTitle" Type="Text" X="15" Y="6" Width="280" Height="15" Transparent="yes" NoPrefix="yes"
+                 Text="{\WixUI_Font_Title}Ready to Upgrade [ProductName]"
+                 ShowCondition="NAIKAV_ACTION = &quot;UPGRADE&quot;"
+                 HideCondition="NAIKAV_ACTION &lt;&gt; &quot;UPGRADE&quot;" />
+        <Control Id="RepairTitle" Type="Text" X="15" Y="6" Width="280" Height="15" Transparent="yes" NoPrefix="yes"
+                 Text="{\WixUI_Font_Title}Ready to Repair [ProductName]"
+                 ShowCondition="NAIKAV_ACTION = &quot;REPAIR&quot;"
+                 HideCondition="NAIKAV_ACTION &lt;&gt; &quot;REPAIR&quot;" />
+        <Control Id="ReinstallTitle" Type="Text" X="15" Y="6" Width="280" Height="15" Transparent="yes" NoPrefix="yes"
+                 Text="{\WixUI_Font_Title}Ready to Reinstall [ProductName]"
+                 ShowCondition="NAIKAV_ACTION = &quot;REINSTALL&quot;"
+                 HideCondition="NAIKAV_ACTION &lt;&gt; &quot;REINSTALL&quot;" />
+        <Control Id="UninstallTitle" Type="Text" X="15" Y="6" Width="280" Height="15" Transparent="yes" NoPrefix="yes"
+                 Text="{\WixUI_Font_Title}Ready to Uninstall [ProductName]"
+                 ShowCondition="NAIKAV_ACTION = &quot;UNINSTALL&quot;"
+                 HideCondition="NAIKAV_ACTION &lt;&gt; &quot;UNINSTALL&quot;" />
+
+        <Control Id="Description" Type="Text" X="25" Y="23" Width="310" Height="15" Transparent="yes" NoPrefix="yes" Text="Review the details below and click Proceed to continue." />
+
+        <Control Id="UpgradeBody" Type="Text" X="20" Y="64" Width="330" Height="44" NoPrefix="yes"
+                 Text="Setup will upgrade NaikAVPlayer from version [INSTALLED_VERSION] to version [ProductVersion] in [INSTALLFOLDER] and ensure only a single installation remains."
+                 ShowCondition="NAIKAV_ACTION = &quot;UPGRADE&quot;"
+                 HideCondition="NAIKAV_ACTION &lt;&gt; &quot;UPGRADE&quot;" />
+        <Control Id="RepairBody" Type="Text" X="20" Y="64" Width="330" Height="44" NoPrefix="yes"
+                 Text="Setup will repair missing or corrupted files, shortcuts, and registry entries for NaikAVPlayer ([ProductVersion]) in [INSTALLFOLDER]."
+                 ShowCondition="NAIKAV_ACTION = &quot;REPAIR&quot;"
+                 HideCondition="NAIKAV_ACTION &lt;&gt; &quot;REPAIR&quot;" />
+        <Control Id="ReinstallBody" Type="Text" X="20" Y="64" Width="330" Height="44" NoPrefix="yes"
+                 Text="Setup will reinstall NaikAVPlayer ([ProductVersion]) using the binaries packaged inside this installer and consolidate any duplicate installations."
+                 ShowCondition="NAIKAV_ACTION = &quot;REINSTALL&quot;"
+                 HideCondition="NAIKAV_ACTION &lt;&gt; &quot;REINSTALL&quot;" />
+        <Control Id="UninstallBody" Type="Text" X="20" Y="64" Width="330" Height="44" NoPrefix="yes"
+                 Text="Setup will uninstall NaikAVPlayer ([INSTALLED_VERSION]) from this computer. No new version will be installed."
+                 ShowCondition="NAIKAV_ACTION = &quot;UNINSTALL&quot;"
+                 HideCondition="NAIKAV_ACTION &lt;&gt; &quot;UNINSTALL&quot;" />
+
+        <Control Id="VersionSummary" Type="Text" X="20" Y="120" Width="330" Height="34" NoPrefix="yes" Text="- Installed version &#x2014; [INSTALLED_VERSION]&#13;&#10;- Installer version &#x2014; [ProductVersion]" />
+        <Control Id="PreservationNote" Type="Text" X="20" Y="164" Width="330" Height="28" NoPrefix="yes" Text="Your settings, playlists, and screenshots in %APPDATA%\NaikAVPlayer will be preserved." />
+
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Back" Type="PushButton" X="180" Y="243" Width="56" Height="17" Text="&amp;Back">
+          <Publish Event="NewDialog" Value="ExistingInstallDlg" Order="1" Condition="1" />
+        </Control>
+        <Control Id="Proceed" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" ElevationShield="yes" Text="&amp;Proceed">
+          <!-- Remove any legacy inconsistent-UpgradeCode installs before entering ExecuteAction -->
+          <Publish Event="DoAction" Value="CleanupLegacyInconsistentInstalls" Order="1" Condition="NAIKAV_ACTION &lt;&gt; &quot;UNINSTALL&quot; AND LEGACY_INCONSISTENT_CODES" />
+
+          <!-- Upgrade (handled atomically by RemoveExistingProducts in ExecuteAction) -->
+          <Publish Event="EndDialog" Value="Return" Order="2" Condition="NAIKAV_ACTION = &quot;UPGRADE&quot; AND (LEGACY_CLEANUP_RESULT = &quot;OK&quot; OR NOT LEGACY_CLEANUP_RESULT)" />
+
+          <!-- Repair: native Event="Reinstall" / ReinstallMode="amus" when same ProductCode is installed -->
+          <Publish Event="ReinstallMode" Value="amus" Order="2" Condition="NAIKAV_ACTION = &quot;REPAIR&quot; AND Installed AND DUPLICATE_INSTALL_COUNT = &quot;1&quot; AND NOT LEGACY_INCONSISTENT_CODES" />
+          <Publish Event="Reinstall" Value="All" Order="3" Condition="NAIKAV_ACTION = &quot;REPAIR&quot; AND Installed AND DUPLICATE_INSTALL_COUNT = &quot;1&quot; AND NOT LEGACY_INCONSISTENT_CODES" />
+          <Publish Event="EndDialog" Value="Return" Order="4" Condition="NAIKAV_ACTION = &quot;REPAIR&quot; AND (LEGACY_CLEANUP_RESULT = &quot;OK&quot; OR NOT LEGACY_CLEANUP_RESULT)" />
+
+          <!-- Reinstall: native Event="Reinstall" / ReinstallMode="vamus" when same ProductCode is installed -->
+          <Publish Event="ReinstallMode" Value="vamus" Order="2" Condition="NAIKAV_ACTION = &quot;REINSTALL&quot; AND Installed AND DUPLICATE_INSTALL_COUNT = &quot;1&quot; AND NOT LEGACY_INCONSISTENT_CODES" />
+          <Publish Event="Reinstall" Value="All" Order="3" Condition="NAIKAV_ACTION = &quot;REINSTALL&quot; AND Installed AND DUPLICATE_INSTALL_COUNT = &quot;1&quot; AND NOT LEGACY_INCONSISTENT_CODES" />
+          <Publish Event="EndDialog" Value="Return" Order="4" Condition="NAIKAV_ACTION = &quot;REINSTALL&quot; AND (LEGACY_CLEANUP_RESULT = &quot;OK&quot; OR NOT LEGACY_CLEANUP_RESULT)" />
+
+          <!-- Uninstall: native Event="Remove" Value="All" when single current ProductCode is installed -->
+          <Publish Event="Remove" Value="All" Order="2" Condition="NAIKAV_ACTION = &quot;UNINSTALL&quot; AND Installed AND DUPLICATE_INSTALL_COUNT = &quot;1&quot; AND NOT LEGACY_INCONSISTENT_CODES" />
+          <Publish Event="EndDialog" Value="Return" Order="3" Condition="NAIKAV_ACTION = &quot;UNINSTALL&quot; AND Installed AND DUPLICATE_INSTALL_COUNT = &quot;1&quot; AND NOT LEGACY_INCONSISTENT_CODES" />
+
+          <!-- Uninstall: external msiexec /x when a different ProductCode or duplicate entries exist -->
+          <Publish Event="DoAction" Value="UninstallExistingInstallations" Order="2" Condition="NAIKAV_ACTION = &quot;UNINSTALL&quot; AND (NOT Installed OR DUPLICATE_INSTALL_COUNT &lt;&gt; &quot;1&quot; OR LEGACY_INCONSISTENT_CODES)" />
+          <Publish Event="NewDialog" Value="UninstallCompleteDlg" Order="3" Condition="NAIKAV_ACTION = &quot;UNINSTALL&quot; AND (NOT Installed OR DUPLICATE_INSTALL_COUNT &lt;&gt; &quot;1&quot; OR LEGACY_INCONSISTENT_CODES) AND UNINSTALL_RESULT = &quot;OK&quot;" />
+          <Publish Event="DoAction" Value="DetectExistingInstallations" Order="4" Condition="NAIKAV_ACTION = &quot;UNINSTALL&quot; AND (NOT Installed OR DUPLICATE_INSTALL_COUNT &lt;&gt; &quot;1&quot; OR LEGACY_INCONSISTENT_CODES) AND UNINSTALL_RESULT &lt;&gt; &quot;OK&quot;" />
+          <Publish Event="NewDialog" Value="ExistingInstallDlg" Order="5" Condition="NAIKAV_ACTION = &quot;UNINSTALL&quot; AND (NOT Installed OR DUPLICATE_INSTALL_COUNT &lt;&gt; &quot;1&quot; OR LEGACY_INCONSISTENT_CODES) AND UNINSTALL_RESULT &lt;&gt; &quot;OK&quot;" />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="Cancel">
+          <Publish Event="SpawnDialog" Value="CancelDlg" Order="1" Condition="1" />
+        </Control>
+      </Dialog>
+
+      <!-- Completion Dialog after uninstalling a different-ProductCode or duplicate installation -->
+      <Dialog Id="UninstallCompleteDlg" Width="370" Height="270" Title="[ProductName] Setup">
+        <Control Id="Bitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="234" TabSkip="no" Text="WixUI_Bmp_Dialog" />
+        <Control Id="Title" Type="Text" X="135" Y="20" Width="220" Height="40" Transparent="yes" NoPrefix="yes" Text="{\WixUI_Font_Bigger}[ProductName] Uninstalled" />
+        <Control Id="Description" Type="Text" X="135" Y="70" Width="220" Height="80" Transparent="yes" NoPrefix="yes" Text="All detected installations of [ProductName] have been removed from this computer. Your user settings, playlists, and screenshots in %APPDATA%\NaikAVPlayer were preserved." />
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Finish" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Cancel="yes" Text="&amp;Finish">
+          <Publish Event="EndDialog" Value="Exit" Order="1" Condition="1" />
+        </Control>
+      </Dialog>
+
+      <!-- Fresh Install Flow (standard WixUI_FeatureTree navigation) -->
+      <Publish Dialog="LicenseAgreementDlg" Control="Print" Event="DoAction" Value="WixUIPrintEula_X64" Order="1" Condition="1" />
+      <Publish Dialog="LicenseAgreementDlg" Control="Back" Event="NewDialog" Value="NaikWelcomeDlg" Condition="1" />
+      <Publish Dialog="LicenseAgreementDlg" Control="Next" Event="NewDialog" Value="CustomizeDlg" Condition="LicenseAccepted = &quot;1&quot;" />
+
+      <Publish Dialog="CustomizeDlg" Control="Back" Event="NewDialog" Value="LicenseAgreementDlg" Condition="NOT Installed" />
+      <Publish Dialog="CustomizeDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg" Condition="1" />
+
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="CustomizeDlg" Condition="NOT Installed" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="NaikWelcomeDlg" Condition="Installed AND PATCH" />
+
+      <Publish Dialog="ExitDialog" Control="Finish" Event="EndDialog" Value="Return" Order="999" Condition="1" />
+
+      <!-- UI Sequence: detect existing installations before NaikWelcomeDlg / ExistingInstallDlg -->
+      <InstallUISequence>
+        <Custom Action="DetectExistingInstallations" After="AppSearch" />
+        <Show Dialog="ExistingInstallDlg" Before="ProgressDlg" Condition="(Installed OR EXISTING_INSTALL_DETECTED = &quot;1&quot;) AND NOT RESUME AND NOT Preselected AND NOT PATCH" />
+        <Show Dialog="NaikWelcomeDlg" Before="ProgressDlg" Condition="(NOT Installed AND EXISTING_INSTALL_DETECTED &lt;&gt; &quot;1&quot;) OR PATCH" />
+      </InstallUISequence>
+    </UI>
+
+    <UIRef Id="WixUI_Common" />
+  </Fragment>
+</Wix>

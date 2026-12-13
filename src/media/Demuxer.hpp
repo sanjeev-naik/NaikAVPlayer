@@ -73,6 +73,7 @@ private:
     std::atomic<bool> m_seekRequested;
     std::atomic<double> m_seekTargetTime;
     std::mutex m_seekMutex;
+    mutable std::mutex m_audioStreamMutex;
     std::atomic<bool> m_eof;
 
     // Seek catch-up coordination: while active, audio packets from before
@@ -96,7 +97,9 @@ private:
     // Set once the AudioDecoder exists (see attachAudioPausedFlag). Lets the
     // read loop tell whether the audio packet queue currently has a consumer
     // draining it, so it never blocks pushing to a queue nothing is popping.
-    std::atomic<bool>* m_audioPausedFlag = nullptr;
+    std::atomic<std::atomic<bool>*> m_audioPausedFlag{nullptr};
+    bool m_audioOnly = false;
+    std::atomic<bool> m_audioMuted{false};
 
     void threadLoop();
     void performSeek();
@@ -129,10 +132,13 @@ public:
     // Enter/leave seek catch-up mode (see SeekCatchupMode)
     void setCatchup(SeekCatchupMode mode, double targetSeconds);
 
+    void setAudioOnly(bool audioOnly) { m_audioOnly = audioOnly; }
+    void setAudioMuted(bool muted) { m_audioMuted.store(muted, std::memory_order_relaxed); }
+
     // Give the demuxer a live view of AudioDecoder's paused flag. Must be
     // called before start(), since the read loop is not synchronized with
     // this pointer assignment.
-    void attachAudioPausedFlag(std::atomic<bool>* flag) { m_audioPausedFlag = flag; }
+    void attachAudioPausedFlag(std::atomic<bool>* flag) { m_audioPausedFlag.store(flag, std::memory_order_relaxed); }
 
     // Attach subtitle packet queue for embedded subtitle demuxing
     void attachSubtitleQueue(ThreadSafeQueue<AVPacket*>* queue) { m_subtitleQueue = queue; }
@@ -154,7 +160,10 @@ public:
     const std::vector<naikav::subtitle::SubtitleTrackInfo>& getSubtitleTracks() const { return m_subtitleTracks; }
 
     AVCodecParameters* getVideoCodecParams() const { return m_videoCodecParams; }
-    AVCodecParameters* getAudioCodecParams() const { return m_audioCodecParams; }
+    AVCodecParameters* getAudioCodecParams() const {
+        std::lock_guard<std::mutex> lock(m_audioStreamMutex);
+        return m_audioCodecParams;
+    }
     AVCodecParameters* getAudioCodecParams(int streamIdx) const;
     AVRational getAudioTimeBase(int streamIdx) const;
     int64_t getAudioStartTime(int streamIdx) const;
@@ -177,9 +186,15 @@ public:
     // expose. Probed once at open(); see probeHdrMetadata().
     float getProbedMasteringPeakNits() const { return m_probedMasteringNits; }
     float getProbedContentLightNits() const { return m_probedContentLightNits; }
-    AVRational getAudioTimeBase() const { return m_audioTimeBase; }
+    AVRational getAudioTimeBase() const {
+        std::lock_guard<std::mutex> lock(m_audioStreamMutex);
+        return m_audioTimeBase;
+    }
     int64_t getVideoStartTime() const { return m_videoStartTime; }
-    int64_t getAudioStartTime() const { return m_audioStartTime; }
+    int64_t getAudioStartTime() const {
+        std::lock_guard<std::mutex> lock(m_audioStreamMutex);
+        return m_audioStartTime;
+    }
     double getDuration() const { return m_duration; }
     bool isEOF() const { return m_eof.load(); }
     bool isSeekRequested() const { return m_seekRequested.load(); }

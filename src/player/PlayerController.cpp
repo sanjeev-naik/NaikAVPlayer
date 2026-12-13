@@ -1,4 +1,5 @@
 #include "player/PlayerController.hpp"
+#include "core/FFmpegCompat.hpp"
 #include "audio/dsp/ReplayGainTags.hpp"
 #include <chrono>
 #include <cmath>
@@ -12,6 +13,12 @@ bool g_videoThreadEnabled = true;
 namespace {
 // Seek catch-up tuning
 constexpr double kMinCatchupGap = 0.35;      // below this a plain jump looks identical
+
+void freeDecodedFrame(DecodedFrame& df) {
+    if (df.frame) {
+        av_frame_free(&df.frame);
+    }
+}
 } // namespace
 
 PlayerController::PlayerController()
@@ -154,6 +161,7 @@ bool PlayerController::openFile(const std::string& filename, bool resetPlaylist)
                     m_audioDecoder->setVolume(m_volume);
                     m_audioDecoder->setPlaybackSpeed(m_playbackSpeed.load());
                     m_audioDecoder->applyDspSettings(m_audioDspSettings);
+                    m_audioDecoder->setVisualizerActive(!m_hasVideo);
                 }
             }
             if (m_hasAudio) {
@@ -510,24 +518,21 @@ void PlayerController::seek(double seconds) {
     m_demuxer->setCatchup(SeekCatchupMode::LANDING, seconds);
     m_demuxer->seek(seconds);
     if (m_hasExternalAudio && m_externalAudioDemuxer) {
+        m_externalAudioDemuxer->setCatchup(SeekCatchupMode::LANDING, seconds);
         m_externalAudioDemuxer->seek(seconds);
     }
-    m_videoQueue.clear([](AVPacket*& pkt) { av_packet_free(&pkt); });
-    m_audioQueue.clear([](AVPacket*& pkt) { av_packet_free(&pkt); });
+    m_videoQueue.clear(naikavFreePacket);
+    m_audioQueue.clear(naikavFreePacket);
     {
         std::lock_guard<std::mutex> subLock(m_subtitleMutex);
-        m_subtitleQueue.clear([](AVPacket*& pkt) { av_packet_free(&pkt); });
+        m_subtitleQueue.clear(naikavFreePacket);
         if (m_subtitleDecoder) {
             m_subtitleDecoder->flush();
         }
     }
     {
         std::lock_guard<std::mutex> decoderLock(m_videoDecoderMutex);
-        m_decodedFrameQueue.clear([](DecodedFrame& df) {
-            if (df.frame) {
-                av_frame_free(&df.frame);
-            }
-        });
+        m_decodedFrameQueue.clear(freeDecodedFrame);
         if (m_videoDecoder) {
             m_videoDecoder->flush();
         }
@@ -545,6 +550,9 @@ void PlayerController::instantSeek(double seconds) {
         m_catchupMode.store(SeekCatchupMode::NONE);
         if (m_demuxer) {
             m_demuxer->setCatchup(SeekCatchupMode::NONE, 0.0);
+        }
+        if (m_externalAudioDemuxer) {
+            m_externalAudioDemuxer->setCatchup(SeekCatchupMode::NONE, 0.0);
         }
     }
 
@@ -566,11 +574,11 @@ void PlayerController::instantSeek(double seconds) {
     }
 
     // Force clear our queues immediately from this thread to speed up seek response
-    m_videoQueue.clear([](AVPacket*& pkt) { av_packet_free(&pkt); });
-    m_audioQueue.clear([](AVPacket*& pkt) { av_packet_free(&pkt); });
+    m_videoQueue.clear(naikavFreePacket);
+    m_audioQueue.clear(naikavFreePacket);
     {
         std::lock_guard<std::mutex> subLock(m_subtitleMutex);
-        m_subtitleQueue.clear([](AVPacket*& pkt) { av_packet_free(&pkt); });
+        m_subtitleQueue.clear(naikavFreePacket);
         if (m_subtitleDecoder) {
             m_subtitleDecoder->flush();
         }
@@ -579,11 +587,7 @@ void PlayerController::instantSeek(double seconds) {
     // Flush decoders and clear decoded frame queue under lock
     {
         std::lock_guard<std::mutex> lock(m_videoDecoderMutex);
-        m_decodedFrameQueue.clear([](DecodedFrame& df) {
-            if (df.frame) {
-                av_frame_free(&df.frame);
-            }
-        });
+        m_decodedFrameQueue.clear(freeDecodedFrame);
         if (m_hasVideo && m_videoDecoder) {
             m_videoDecoder->flush();
         }
@@ -641,11 +645,7 @@ void PlayerController::stop() {
         m_videoThread.join();
     }
 
-    m_decodedFrameQueue.clear([](DecodedFrame& df) {
-        if (df.frame) {
-            av_frame_free(&df.frame);
-        }
-    });
+    m_decodedFrameQueue.clear(freeDecodedFrame);
 
     if (m_demuxer) {
         m_demuxer->stop();
@@ -660,9 +660,9 @@ void PlayerController::stop() {
     }
 
     // Drop any packets remaining in queues
-    m_videoQueue.clear([](AVPacket*& pkt) { av_packet_free(&pkt); });
-    m_audioQueue.clear([](AVPacket*& pkt) { av_packet_free(&pkt); });
-    m_dummyVideoQueue.clear([](AVPacket*& pkt) { av_packet_free(&pkt); });
+    m_videoQueue.clear(naikavFreePacket);
+    m_audioQueue.clear(naikavFreePacket);
+    m_dummyVideoQueue.clear(naikavFreePacket);
 
     // Reclaim memory
     m_demuxer.reset();
@@ -670,7 +670,7 @@ void PlayerController::stop() {
 
     {
         std::lock_guard<std::mutex> lock(m_subtitleMutex);
-        m_subtitleQueue.clear([](AVPacket*& pkt) { av_packet_free(&pkt); });
+        m_subtitleQueue.clear(naikavFreePacket);
         if (m_subtitleDecoder) {
             m_subtitleDecoder->reset();
             m_subtitleDecoder.reset();
@@ -694,6 +694,7 @@ void PlayerController::stop() {
     m_hasAudio = false;
     m_hasVideo = false;
     m_videoClock = 0.0;
+    invalidateVideoInfoCache();
     // Nothing has been converted for the next file yet, so stop reporting
     // the previous one's output size.
     m_lastOutputWidth.store(0, std::memory_order_relaxed);
@@ -741,16 +742,20 @@ double PlayerController::getCurrentTime() {
     double duration = getDuration();
     bool reachedEnd = false;
 
+    const bool audioEof =
+        (m_selectedAudioTrack.load() == -2 && m_externalAudioDemuxer)
+            ? m_externalAudioDemuxer->isEOF()
+            : (m_demuxer ? m_demuxer->isEOF() : true);
     if (duration > 0.0 && currentTime >= duration) {
         reachedEnd = true;
     } else if (m_hasVideo && m_demuxer && m_demuxer->isEOF()) {
         bool videoQueueEmpty = m_videoQueue.empty();
-        bool audioQueueEmpty = !m_hasAudio || m_audioQueue.empty();
+        bool audioQueueEmpty = !m_hasAudio || (m_audioQueue.empty() && audioEof);
         if (videoQueueEmpty && audioQueueEmpty) {
             reachedEnd = true;
         }
     } else if (!m_hasVideo && m_demuxer && m_demuxer->isEOF()) {
-        bool audioQueueEmpty = !m_hasAudio || m_audioQueue.empty();
+        bool audioQueueEmpty = !m_hasAudio || (m_audioQueue.empty() && audioEof);
         if ((duration <= 0.0 || currentTime >= (duration - 0.25)) && audioQueueEmpty) {
             reachedEnd = true;
         }
@@ -840,8 +845,17 @@ std::string PlayerController::getVideoCodecName() const {
 }
 
 std::string PlayerController::getAudioCodecName() const {
-    if (m_hasAudio && m_demuxer) {
-        AVCodecParameters* params = m_demuxer->getAudioCodecParams();
+    if (m_hasAudio) {
+        AVCodecParameters* params = nullptr;
+        if (m_selectedAudioTrack.load() == -2) {
+            std::lock_guard<std::mutex> lock(m_audioTrackMutex);
+            if (m_externalAudioDemuxer) {
+                params = m_externalAudioDemuxer->getAudioCodecParams(
+                    m_externalAudioDemuxer->getAudioStreamIndex());
+            }
+        } else if (m_demuxer) {
+            params = m_demuxer->getAudioCodecParams();
+        }
         if (params) {
             const char* name = avcodec_get_name(params->codec_id);
             if (name) {
@@ -1018,18 +1032,23 @@ void PlayerController::applyGenrePresetIfEnabled() {
     std::string genre = m_demuxer->getGenreTag();
     naikav::dsp::AudioDspSettings genreSettings;
     if (naikav::dsp::presetForGenreTag(genre, genreSettings)) {
-        // Preserve the toggle itself -- applying a preset struct wholesale
-        // would otherwise reset autoGenrePresetEnabled to that preset's
-        // (always-false) default, turning the feature off after using it
-        // exactly once.
+        // Preserve user toggles unrelated to tonal presets (auto-genre and
+        // spectrum analyzer) so loading or auto-selecting a genre preset never
+        // clears them.
         genreSettings.autoGenrePresetEnabled = true;
+        genreSettings.spectrumAnalyzerEnabled = m_audioDspSettings.spectrumAnalyzerEnabled;
         setAudioDspSettings(genreSettings);
         persistAudioDspSettings();
     }
 }
 
 bool PlayerController::isEOF() const {
-    return m_demuxer ? m_demuxer->isEOF() : false;
+    const bool mainEof = m_demuxer ? m_demuxer->isEOF() : false;
+    if (m_selectedAudioTrack.load() == -2 && m_externalAudioDemuxer) {
+        return m_hasVideo ? (mainEof && m_externalAudioDemuxer->isEOF())
+                          : m_externalAudioDemuxer->isEOF();
+    }
+    return mainEof;
 }
 
 bool PlayerController::isSeeking() const {
@@ -1212,6 +1231,11 @@ void PlayerController::videoThreadLoop() {
                         m_displayHeight.load(std::memory_order_relaxed),
                         getColorAdjustSettings());
                     if (converted) {
+                        {
+                            std::lock_guard<std::mutex> cache(m_videoInfoCacheMutex);
+                            m_cachedColorInfo = m_videoDecoder->getColorInfo();
+                            m_colorInfoCached = true;
+                        }
                         srcFrame = m_videoDecoder->getYUVFrame();
                         if (srcFrame && srcFrame->data[0]) {
                             framePts = m_videoDecoder->getCurrentFramePts();
@@ -1264,9 +1288,7 @@ void PlayerController::videoThreadLoop() {
                         // timeout, drop the oldest buffered frame and keep
                         // decoding instead of ever getting stuck.
                         if (!m_decodedFrameQueue.push_wait_or_drop(df, std::chrono::milliseconds(500),
-                                                                    [](DecodedFrame& d) {
-                                                                        if (d.frame) av_frame_free(&d.frame);
-                                                                    })) {
+                                                                    freeDecodedFrame)) {
                             av_frame_free(&df.frame);
                         }
                     } else {
@@ -1320,6 +1342,9 @@ void PlayerController::finishCatchup(double resumePts) {
     }
     if (m_demuxer) {
         m_demuxer->setCatchup(SeekCatchupMode::NONE, 0.0);
+    }
+    if (m_externalAudioDemuxer) {
+        m_externalAudioDemuxer->setCatchup(SeekCatchupMode::NONE, 0.0);
     }
 
     m_catchupPos.store(resumePts);
@@ -1778,10 +1803,8 @@ int PlayerController::getPlaybackHeight() const {
 size_t PlayerController::getAudioFrameQueueSize() const {
     std::lock_guard<std::mutex> audioLock(m_audioDecoderMutex);
     if (m_hasAudio && m_audioDecoder) {
-        // Frame size is (channel count * 2 bytes for 16-bit PCM); channel
-        // count depends on the resolved output layout (stereo downmix or
-        // preserved surround), not always 2.
-        int bytesPerFrame = m_audioDecoder->getOutputChannelCount() * 2;
+        int bytesPerFrame = m_audioDecoder->getOutputChannelCount() *
+                            m_audioDecoder->getOutputBytesPerSample();
         if (bytesPerFrame <= 0) {
             return 0;
         }
@@ -1827,7 +1850,7 @@ void PlayerController::selectSubtitleTrack(int trackId) {
         if (m_demuxer) {
             m_demuxer->setSubtitleStreamIndex(-1);
         }
-        m_subtitleQueue.clear([](AVPacket*& pkt) { av_packet_free(&pkt); });
+        m_subtitleQueue.clear(naikavFreePacket);
         if (m_subtitleDecoder && !m_subtitleDecoder->isExternal()) {
             m_subtitleDecoder->reset();
         }
@@ -1837,7 +1860,7 @@ void PlayerController::selectSubtitleTrack(int trackId) {
         if (m_demuxer) {
             m_demuxer->setSubtitleStreamIndex(-1);
         }
-        m_subtitleQueue.clear([](AVPacket*& pkt) { av_packet_free(&pkt); });
+        m_subtitleQueue.clear(naikavFreePacket);
         if (!m_subtitleDecoder || !m_subtitleDecoder->isExternal()) {
             if (m_hasExternalSubtitle) {
                 m_subtitleDecoder = std::make_unique<naikav::subtitle::SubtitleDecoder>();
@@ -1849,7 +1872,7 @@ void PlayerController::selectSubtitleTrack(int trackId) {
         // Embedded subtitle stream
         if (m_demuxer) {
             m_demuxer->setSubtitleStreamIndex(trackId);
-            m_subtitleQueue.clear([](AVPacket*& pkt) { av_packet_free(&pkt); });
+            m_subtitleQueue.clear(naikavFreePacket);
             m_subtitleDecoder = std::make_unique<naikav::subtitle::SubtitleDecoder>();
             AVCodecParameters* params = m_demuxer->getSubtitleCodecParams(trackId);
             AVRational tb = m_demuxer->getSubtitleTimeBase(trackId);
@@ -1995,7 +2018,10 @@ bool PlayerController::selectAudioTrack(int trackId) {
         if (m_demuxer) {
             m_demuxer->selectAudioStream(-1);
         }
-        m_audioQueue.clear([](AVPacket*& pkt) { av_packet_free(&pkt); });
+        if (m_externalAudioDemuxer) {
+            m_externalAudioDemuxer->setAudioMuted(true);
+        }
+        m_audioQueue.clear(naikavFreePacket);
         {
             std::lock_guard<std::mutex> audioLock(m_audioDecoderMutex);
             if (m_audioDecoder) {
@@ -2032,7 +2058,7 @@ bool PlayerController::selectAudioTrack(int trackId) {
                 m_audioDecoder->stop();
                 m_audioDecoder.reset();
             }
-            m_audioQueue.clear([](AVPacket*& pkt) { av_packet_free(&pkt); });
+            m_audioQueue.clear(naikavFreePacket);
             applyAudioQueueCapacity(
                 m_externalAudioDemuxer->getAudioCodecParams(extAudioIdx));
 
@@ -2052,19 +2078,22 @@ bool PlayerController::selectAudioTrack(int trackId) {
                 m_audioDecoder->setVolume(m_volume);
                 m_audioDecoder->setPlaybackSpeed(m_playbackSpeed.load());
                 m_audioDecoder->applyDspSettings(m_audioDspSettings);
+                m_audioDecoder->setVisualizerActive(!m_hasVideo);
                 m_externalAudioDemuxer->attachAudioPausedFlag(&m_audioDecoder->pausedFlag());
                 m_audioDecoder->attachSeekGeneration(m_externalAudioDemuxer->seekGenerationPtr());
                 m_audioDecoder->setClock(currentPos);
             }
         }
 
+        m_externalAudioDemuxer->setAudioMuted(false);
+        m_externalAudioDemuxer->start();
         m_selectedAudioTrack.store(-2);
 
         // Synchronize external audio to current playback position
-        m_externalAudioDemuxer->seek(currentPos);
         if (m_hasVideo) {
             seek(currentPos);
         } else {
+            m_externalAudioDemuxer->seek(currentPos);
             if (wasPlaying && m_hasAudio) {
                 std::lock_guard<std::mutex> audioLock(m_audioDecoderMutex);
                 m_audioDecoder->start();
@@ -2081,6 +2110,9 @@ bool PlayerController::selectAudioTrack(int trackId) {
             std::cerr << "Error: Failed to select audio stream index " << trackId << std::endl;
             return false;
         }
+        if (m_externalAudioDemuxer) {
+            m_externalAudioDemuxer->setAudioMuted(true);
+        }
 
         {
             std::lock_guard<std::mutex> audioLock(m_audioDecoderMutex);
@@ -2088,7 +2120,7 @@ bool PlayerController::selectAudioTrack(int trackId) {
                 m_audioDecoder->stop();
                 m_audioDecoder.reset();
             }
-            m_audioQueue.clear([](AVPacket*& pkt) { av_packet_free(&pkt); });
+            m_audioQueue.clear(naikavFreePacket);
             applyAudioQueueCapacity(m_demuxer->getAudioCodecParams(trackId));
 
             m_audioDecoder = std::make_unique<AudioDecoder>(
@@ -2107,6 +2139,7 @@ bool PlayerController::selectAudioTrack(int trackId) {
                 m_audioDecoder->setVolume(m_volume);
                 m_audioDecoder->setPlaybackSpeed(m_playbackSpeed.load());
                 m_audioDecoder->applyDspSettings(m_audioDspSettings);
+                m_audioDecoder->setVisualizerActive(!m_hasVideo);
             }
         }
         if (m_hasAudio) {
@@ -2146,11 +2179,12 @@ bool PlayerController::selectAudioTrack(int trackId) {
 bool PlayerController::loadExternalAudio(const std::string& filepath) {
     if (filepath.empty()) return false;
 
-    // Create and open external audio demuxer
+    // Create and open external audio demuxer (audio-only mode skips video packets)
     auto extDemuxer = std::make_unique<Demuxer>(
         filepath, m_dummyVideoQueue, m_audioQueue,
         m_metrics->m_demuxTimePerPacketUs, m_metrics->m_profilingEnabled
     );
+    extDemuxer->setAudioOnly(true);
 
     if (!extDemuxer->open()) {
         std::cerr << "Failed to open external audio file: " << filepath << std::endl;
@@ -2161,8 +2195,6 @@ bool PlayerController::loadExternalAudio(const std::string& filepath) {
         std::cerr << "External media file has no audio streams: " << filepath << std::endl;
         return false;
     }
-
-    extDemuxer->start();
 
     {
         std::lock_guard<std::mutex> lock(m_audioTrackMutex);
@@ -2185,6 +2217,11 @@ bool PlayerController::loadExternalAudio(const std::string& filepath) {
         std::string filename = (lastSlash != std::string::npos) ? filepath.substr(lastSlash + 1) : filepath;
         m_externalAudioTrack.title = filename;
         m_hasExternalAudio = true;
+        // Force selectAudioTrack(-2) below to rebind AudioDecoder even if an
+        // earlier external track (-2) was already active.
+        if (m_selectedAudioTrack.load() == -2) {
+            m_selectedAudioTrack.store(-1);
+        }
     }
 
     return selectAudioTrack(-2);

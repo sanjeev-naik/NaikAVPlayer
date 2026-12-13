@@ -6,6 +6,7 @@
 #include <system_error>
 #include <vector>
 
+#include "core/LocalPathGuard.hpp"
 #include "playlist/MediaFileFilter.hpp"
 #include "playlist/PlaylistItem.hpp"
 
@@ -20,11 +21,9 @@ inline std::string trim(const std::string& s) {
     return s.substr(start, end - start + 1);
 }
 
-// A "scheme://" prefix marks a network URL (http://, rtsp://, etc.), never a
-// local path -- Windows drive-letter paths ("C:\...") use a single colon and
-// no slashes, so this can't misfire on those.
+// Rejects URI schemes ("scheme://"), pipe: pseudo-URIs, and network UNC shares.
 inline bool looksLikeNetworkUrl(const std::string& s) {
-    return s.find("://") != std::string::npos;
+    return naikav::core::isNetworkOrRemotePath(s);
 }
 
 inline bool fileExists(const std::string& path) {
