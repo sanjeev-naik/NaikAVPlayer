@@ -804,7 +804,6 @@ int main(int argc, char *argv[]) {
   bool benchHasPrevFramePresent = false;
   uint64_t benchFramesPresentedTotal = 0;
   uint64_t benchFramesPresentedSteady = 0;
-  uint64_t benchDropsAtWarmupEnd = 0;
   uint64_t benchWarmupDecoded = 0;
   uint64_t benchWarmupDropsLate = 0;
   uint64_t benchWarmupDropsSupersede = 0;
@@ -1641,6 +1640,9 @@ int main(int argc, char *argv[]) {
       const bool hasDirectGpu =
           d3d11DirectActive && d3d11Processor.hasCachedShaderFrame();
 #else
+      (void)rendOutW;
+      (void)rendOutH;
+      (void)d3d11DirectActive;
       const bool hasDirectGpu = false;
 #endif
       const bool hasRenderableVideo =
@@ -1813,8 +1815,6 @@ int main(int argc, char *argv[]) {
             benchSteadyStart = presentEnd;
             benchLastSampledUploadCounter = benchFramesPresentedTotal;
             const auto &pmW = controller.getPipelineMetrics();
-            benchDropsAtWarmupEnd =
-                pmW.m_framesDroppedCount.load(std::memory_order_relaxed);
             benchWarmupDecoded =
                 pmW.m_framesDecodedCount.load(std::memory_order_relaxed);
             benchWarmupDropsLate =
