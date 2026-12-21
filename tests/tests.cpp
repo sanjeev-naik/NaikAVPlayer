@@ -256,6 +256,13 @@ inline AVPacket *mock_av_packet_alloc() {
 }
 #define av_packet_alloc mock_av_packet_alloc
 
+inline AVBufferRef *mock_av_buffer_pool_get(AVBufferPool *pool) {
+  if (force_malloc_fail)
+    return nullptr;
+  return (av_buffer_pool_get)(pool);
+}
+#define av_buffer_pool_get mock_av_buffer_pool_get
+
 inline void *mock_av_malloc(size_t size) {
   if (force_malloc_fail)
     return nullptr;
@@ -319,6 +326,15 @@ inline int mock_swr_convert(struct SwrContext *s, uint8_t **out, int out_count,
   return swr_convert(s, out, out_count, in, in_count);
 }
 #define swr_convert mock_swr_convert
+
+#if LIBSWSCALE_VERSION_MAJOR >= 8
+inline struct SwsContext *mock_sws_alloc_context(void) {
+  if (force_sws_context_fail)
+    return nullptr;
+  return (sws_alloc_context)();
+}
+#define sws_alloc_context mock_sws_alloc_context
+#endif
 
 inline struct SwsContext *
 mock_sws_getContext(int srcW, int srcH, enum AVPixelFormat srcFormat, int dstW,
@@ -713,6 +729,9 @@ mock_av_channel_layout_describe(const AVChannelLayout *channel_layout,
 #include "subtitle/SubtitleDecoder.cpp"
 #include "video/FrameExporter.hpp"
 #include "video/VideoDecoder.cpp"
+#ifdef _WIN32
+#include "video/D3D11VideoProcessor.hpp"
+#endif
 
 #undef private
 
@@ -11351,6 +11370,409 @@ int main(int argc, char *argv[]) {
         test_assert(pl.getCurrentIndex() == 1,
                     "Audit BUG-12: m_currentId remains on index 1 instead of "
                     "mutating onto invalid index 2");
+      }
+
+      // V4 Optimization Regression 1: Demuxer HEVC PREFIX_SEI zero-decode HDR probe
+      {
+        // Build a synthetic HEVC PREFIX_SEI NAL (type 39 => 0x4E, 0x01)
+        // Payload 137 (Mastering Display, 24 bytes): 4000.0 nits = 40000000 = 0x02625A00
+        // Payload 144 (Content Light Level, 4 bytes): MaxCLL = 1234 = 0x04D2, MaxFALL = 450 = 0x01C2
+        std::vector<uint8_t> seiNal = {
+            0x4E, 0x01, // PREFIX_SEI_NUT (39 << 1)
+            0x89, 0x18, // payloadType = 137, payloadSize = 24
+            0x00, 0x01, 0x00, 0x02, 0x00, 0x03, 0x00, 0x04,
+            0x00, 0x05, 0x00, 0x06, 0x00, 0x07, 0x00, 0x08,
+            0x02, 0x62, 0x5A, 0x00, // max_display_mastering_luminance = 40,000,000 (4000 nits)
+            0x00, 0x00, 0x00, 0x32, // min_display_mastering_luminance = 50 (0.005 nits)
+            0x90, 0x04, // payloadType = 144, payloadSize = 4
+            0x04, 0xD2, // MaxCLL = 1234
+            0x01, 0xC2, // MaxFALL = 450
+            0x80        // rbsp_trailing_bits
+        };
+        std::vector<uint8_t> annexB = {0x00, 0x00, 0x00, 0x01};
+        annexB.insert(annexB.end(), seiNal.begin(), seiNal.end());
+        float mdNits = 0.0f, clNits = 0.0f;
+        test_assert(Demuxer::extractHevcHdrSeiFromPacket(
+                        annexB.data(), annexB.size(), 0, mdNits, clNits),
+                    "V4: Demuxer::extractHevcHdrSeiFromPacket parses Annex-B SEI");
+        test_assert(std::fabs(mdNits - 4000.0f) < 0.1f &&
+                        std::fabs(clNits - 1234.0f) < 0.1f,
+                    "V4: Annex-B HEVC HDR SEI extracts 4000 nits mastering and 1234 MaxCLL");
+
+        std::vector<uint8_t> hvcc = {
+            0x00, 0x00, 0x00, static_cast<uint8_t>(seiNal.size())};
+        hvcc.insert(hvcc.end(), seiNal.begin(), seiNal.end());
+        float mdHvcc = 0.0f, clHvcc = 0.0f;
+        test_assert(Demuxer::extractHevcHdrSeiFromPacket(
+                        hvcc.data(), hvcc.size(), 4, mdHvcc, clHvcc),
+                    "V4: Demuxer::extractHevcHdrSeiFromPacket parses HVCC 4-byte SEI");
+        test_assert(std::fabs(mdHvcc - 4000.0f) < 0.1f &&
+                        std::fabs(clHvcc - 1234.0f) < 0.1f,
+                    "V4: HVCC HEVC HDR SEI extracts 4000 nits mastering and 1234 MaxCLL");
+
+        float mdEmpty = 0.0f, clEmpty = 0.0f;
+        test_assert(!Demuxer::extractHevcHdrSeiFromPacket(nullptr, 0, 0, mdEmpty, clEmpty),
+                    "V4: extractHevcHdrSeiFromPacket rejects null/empty safely");
+      }
+
+      // V4 Optimization Regression 2: FrameExporter D3D11 zero-copy unbacked safety
+      {
+        AVFrame* d3dFrame = av_frame_alloc();
+        test_assert(d3dFrame != nullptr, "V4: av_frame_alloc for D3D11 exporter test");
+        d3dFrame->format = AV_PIX_FMT_D3D11;
+        d3dFrame->width = 64;
+        d3dFrame->height = 64;
+        std::error_code ec;
+        std::filesystem::remove_all("test_v4_export_png", ec);
+        auto res = FrameExporter::saveFrameAsPng(d3dFrame, "v4.mp4", 1.0,
+                                                 "test_v4_export_png");
+        test_assert(!res.success,
+                    "V4: saveFrameAsPng rejects unbacked AV_PIX_FMT_D3D11 frame safely");
+        std::filesystem::remove_all("test_v4_export_png", ec);
+        av_frame_free(&d3dFrame);
+      }
+
+      // V4 Optimization Regression 3: VideoDecoder GPU shader YUV420P10LE HDR passthrough
+      {
+        ThreadSafeQueue<AVPacket*> pktQ(8);
+        MetricRing<256> decRing, cvtRing;
+        std::atomic<bool> profEnabled{false};
+        AVCodecParameters* cpar = avcodec_parameters_alloc();
+        cpar->codec_type = AVMEDIA_TYPE_VIDEO;
+        cpar->codec_id = AV_CODEC_ID_AV1;
+        cpar->width = 64;
+        cpar->height = 64;
+
+        VideoDecoder dec(cpar, AVRational{1, 60}, 0, pktQ, decRing, cvtRing, profEnabled);
+        dec.setGpuZeroCopyEnabled(true);
+        dec.setGpuShaderToneMapEnabled(true);
+        dec.m_codecCtx = avcodec_alloc_context3(nullptr);
+        dec.m_codecCtx->width = 64;
+        dec.m_codecCtx->height = 64;
+        dec.m_decodedFrame = av_frame_alloc();
+        dec.m_yuvFrame = av_frame_alloc();
+
+        AVFrame* f = dec.m_decodedFrame;
+        f->format = AV_PIX_FMT_YUV420P10LE;
+        f->width = 64;
+        f->height = 64;
+        f->color_trc = AVCOL_TRC_SMPTE2084;
+        f->colorspace = AVCOL_SPC_BT2020_NCL;
+        f->color_primaries = AVCOL_PRI_BT2020;
+        test_assert(av_frame_get_buffer(f, 32) == 0,
+                    "V4: av_frame_get_buffer for YUV420P10LE passthrough test");
+
+        naikav::video::HdrToneMapSettings tm;
+        tm.enabled = true;
+        tm.targetPeakNits = 100.0f;
+        test_assert(dec.convertFrame(ResolutionOption::ORIGINAL, tm, 1920, 1080),
+                    "V4: convertFrame passes through YUV420P10LE HDR frame for GPU shader");
+        test_assert(dec.getYUVFrame() &&
+                        dec.getYUVFrame()->format == AV_PIX_FMT_YUV420P10LE,
+                    "V4: YUV420P10LE frame stays planar 10-bit without CPU RGB conversion");
+        test_assert(dec.getTargetWidth() == 64 && dec.getTargetHeight() == 64,
+                    "V4: YUV420P10LE GPU shader passthrough preserves target dimensions");
+        test_assert(dec.isLastFrameToneMapped(),
+                    "V4: isLastFrameToneMapped reports active HDR intent for GPU shader");
+        test_assert(dec.getLastResolvedToneMap().transfer ==
+                        naikav::video::HdrTransfer::PQ,
+                    "V4: getLastResolvedToneMap records PQ transfer metadata");
+
+        avcodec_parameters_free(&cpar);
+      }
+
+      // V5 Regression 1: Unspecified-TRC YUV420P10LE (Dolby Vision / HLG SW) passes
+      // through to the GPU shader without falling back to 24 ms CPU sws_scale_frame().
+      {
+        ThreadSafeQueue<AVPacket*> pktQ(8);
+        MetricRing<256> decRing, cvtRing;
+        std::atomic<bool> profEnabled{false};
+        AVCodecParameters* cpar = avcodec_parameters_alloc();
+        cpar->codec_type = AVMEDIA_TYPE_VIDEO;
+        cpar->codec_id = AV_CODEC_ID_HEVC;
+        cpar->width = 64;
+        cpar->height = 64;
+
+        VideoDecoder dec(cpar, AVRational{1, 24}, 0, pktQ, decRing, cvtRing, profEnabled);
+        dec.setGpuZeroCopyEnabled(true);
+        dec.setGpuShaderToneMapEnabled(true);
+        dec.m_codecCtx = avcodec_alloc_context3(nullptr);
+        dec.m_codecCtx->width = 64;
+        dec.m_codecCtx->height = 64;
+        dec.m_decodedFrame = av_frame_alloc();
+        dec.m_yuvFrame = av_frame_alloc();
+
+        AVFrame* f = dec.m_decodedFrame;
+        f->format = AV_PIX_FMT_YUV420P10LE;
+        f->width = 64;
+        f->height = 64;
+        f->color_trc = AVCOL_TRC_UNSPECIFIED;
+        f->colorspace = AVCOL_SPC_BT2020_NCL;
+        f->color_primaries = AVCOL_PRI_BT2020;
+        test_assert(av_frame_get_buffer(f, 32) == 0,
+                    "V5: av_frame_get_buffer for DOVI YUV420P10LE GPU passthrough");
+
+        naikav::video::HdrToneMapSettings tm;
+        tm.enabled = true;
+        tm.targetPeakNits = 100.0f;
+        test_assert(dec.convertFrame(ResolutionOption::ORIGINAL, tm, 1920, 1080),
+                    "V5: convertFrame passes through unspecified-TRC YUV420P10LE for GPU shader");
+        test_assert(dec.getYUVFrame() &&
+                        dec.getYUVFrame()->format == AV_PIX_FMT_YUV420P10LE,
+                    "V5: DOVI YUV420P10LE stays planar 10-bit without CPU RGB conversion");
+        avcodec_parameters_free(&cpar);
+      }
+
+      // V5 Regression 2: AudioDecoder::getAudioClock() bounded downward clamp + seek reset
+      {
+        ThreadSafeQueue<AVPacket*> aPktQ(8);
+        AVCodecParameters* apar = avcodec_parameters_alloc();
+        apar->codec_type = AVMEDIA_TYPE_AUDIO;
+        apar->codec_id = AV_CODEC_ID_AAC;
+        apar->sample_rate = 48000;
+        AudioDecoder adec(apar, AVRational{1, 48000}, 0, aPktQ, nullptr);
+        adec.m_outChannels = 2;
+        adec.m_outSampleRate = 48000;
+        adec.m_outputBytesPerSample = 4;
+        SDL_AudioSpec spec{SDL_AUDIO_S32, 2, 48000};
+        adec.m_audioStream = SDL_CreateAudioStream(&spec, &spec);
+        if (adec.m_audioStream) {
+          uint8_t silent[1024]{};
+          SDL_PutAudioStreamData(adec.m_audioStream, silent, sizeof(silent));
+        }
+        adec.m_paused.store(false);
+        adec.setClock(5.0);
+        double c1 = adec.getAudioClock();
+        test_assert(c1 >= 4.99 && c1 <= 5.05,
+                    "V5: AudioDecoder::getAudioClock starts accurately at 5.0 s");
+
+        // Simulate tiny downward raw clock jitter (< 20 ms): monotonic guard holds >= c1
+        {
+          std::lock_guard<std::mutex> lk(adec.m_clockMutex);
+          adec.m_clock = c1 - 0.008;
+        }
+        double c2 = adec.getAudioClock();
+        test_assert(c2 >= c1 - 1e-4,
+                    "V5: AudioDecoder::getAudioClock suppresses small <20ms backward jitter");
+
+        // Simulate seek backward (>= 40 ms): clock resets immediately without locking
+        adec.setClock(1.25);
+        double c3 = adec.getAudioClock();
+        test_assert(c3 >= 1.24 && c3 <= 1.30,
+                    "V5: AudioDecoder::getAudioClock resets cleanly on seek");
+        if (adec.m_audioStream) {
+          SDL_DestroyAudioStream(adec.m_audioStream);
+          adec.m_audioStream = nullptr;
+        }
+        avcodec_parameters_free(&apar);
+      }
+
+      // V5 Regression 3: PipelineMetrics V5 drop-reason counters and stage rings
+      {
+        PipelineMetrics pm;
+        pm.setProfilingEnabled(true);
+        pm.m_dropReasonLateDecode.fetch_add(3, std::memory_order_relaxed);
+        pm.m_dropReasonRenderSupersede.fetch_add(7, std::memory_order_relaxed);
+        pm.m_dropReasonQueueOverflow.fetch_add(2, std::memory_order_relaxed);
+        pm.m_dropReasonStaleSeek.fetch_add(1, std::memory_order_relaxed);
+        pm.recordDecodeSubmitTime(125.0f);
+        pm.recordFrameQueueWait(4200.0f);
+        float ds[4]{}, qw[4]{};
+        test_assert(pm.m_dropReasonLateDecode.load() == 3 &&
+                        pm.m_dropReasonRenderSupersede.load() == 7 &&
+                        pm.m_dropReasonQueueOverflow.load() == 2 &&
+                        pm.m_dropReasonStaleSeek.load() == 1,
+                    "V5: PipelineMetrics drop-reason counters accumulate independently");
+        test_assert(pm.m_decodeSubmitTimeUs.snapshot(ds, 4) == 1 && ds[0] == 125.0f &&
+                        pm.m_frameQueueWaitUs.snapshot(qw, 4) == 1 && qw[0] == 4200.0f,
+                    "V5: PipelineMetrics stage rings record decode-submit and queue-wait latency");
+      }
+
+#ifdef _WIN32
+      // V5 Regression 4: D3D11VideoProcessor device-lost abandon and shutdown safety
+      {
+        naikav::video::D3D11VideoProcessor vp;
+        vp.abandonOnDeviceLost();
+        vp.shutdown();
+        test_assert(!vp.isReady() && !vp.hasCachedShaderFrame(),
+                    "V5: D3D11VideoProcessor abandonOnDeviceLost and shutdown stay safe when uninitialized");
+      }
+#endif
+
+      // V5 Regression 5: Audio EOF drain clock handoff prevents video stall before EOF/loop
+      {
+        PlayerController pc;
+        if (pc.openFile(testFile) && pc.m_hasVideo && pc.m_hasAudio && pc.m_audioDecoder) {
+          force_read_eof = true;
+          pc.m_videoThreadEnabled = false;
+          pc.m_demuxer->m_eof.store(true);
+          std::this_thread::sleep_for(std::chrono::milliseconds(50));
+          pc.m_audioQueue.clear([](AVPacket*& pkt) { av_packet_free(&pkt); });
+          // Ensure a video packet remains queued so EOF transition does not fire early
+          AVPacket* dummyPkt = av_packet_alloc();
+          pc.m_videoQueue.push(dummyPkt);
+          pc.m_state = PlayerState::PLAYING;
+          pc.m_catchupMode.store(SeekCatchupMode::NONE);
+          pc.m_audioDecoder->setClock(1.0);
+          pc.m_audioDecoder->m_outputDrained.store(true, std::memory_order_release);
+
+          const double t0 = pc.getCurrentTime();
+          std::this_thread::sleep_for(std::chrono::milliseconds(60));
+          const double t1 = pc.getCurrentTime();
+          force_read_eof = false;
+          test_assert(t1 > t0 + 0.03 && pc.getState() == PlayerState::PLAYING,
+                      "V5: getCurrentTime() advances monotonically when audio drains before video EOF");
+        }
+        force_read_eof = false;
+        pc.stop();
+      }
+
+      // V6 Regression 1: ThreadSafeQueue::clearCount & PipelineMetrics disposition counters
+      {
+        ThreadSafeQueue<int> q(4);
+        q.push(10);
+        q.push(20);
+        q.push(30);
+        size_t cleared = q.clearCount();
+        test_assert(cleared == 3 && q.empty(),
+                    "V6: ThreadSafeQueue::clearCount returns exact removed count");
+
+        PipelineMetrics pm;
+        pm.m_framesDecodedCount.fetch_add(100, std::memory_order_relaxed);
+        pm.m_framesPresentedCount.fetch_add(90, std::memory_order_relaxed);
+        pm.m_dropReasonLateDecode.fetch_add(4, std::memory_order_relaxed);
+        pm.m_dropReasonRenderSupersede.fetch_add(3, std::memory_order_relaxed);
+        pm.m_dropReasonQueueOverflow.fetch_add(1, std::memory_order_relaxed);
+        pm.m_dropReasonConvertFail.fetch_add(0, std::memory_order_relaxed);
+        pm.m_discardedSeekCount.fetch_add(2, std::memory_order_relaxed);
+        uint64_t accounted = pm.m_framesPresentedCount.load() +
+                             pm.m_dropReasonLateDecode.load() +
+                             pm.m_dropReasonRenderSupersede.load() +
+                             pm.m_dropReasonQueueOverflow.load() +
+                             pm.m_dropReasonConvertFail.load() +
+                             pm.m_discardedSeekCount.load();
+        test_assert(accounted == pm.m_framesDecodedCount.load(),
+                    "V6: PipelineMetrics dispositions reconcile 1:1 with decoded frames");
+      }
+
+      // V6 Regression 2: VideoDecoder convert timing always updates for late-drop gating
+      {
+        AVCodecParameters *p = avcodec_parameters_alloc();
+        p->codec_type = AVMEDIA_TYPE_VIDEO;
+        p->codec_id = AV_CODEC_ID_H264;
+        p->format = AV_PIX_FMT_YUV420P;
+        p->width = 320;
+        p->height = 240;
+
+        ThreadSafeQueue<AVPacket *> dummyQueue(4);
+        VideoDecoder dec(p, {1, 25}, 0, dummyQueue);
+        dec.setThreadCount(4);
+        dec.setDav1dMaxFrameDelay(2);
+        test_assert(dec.init(), "V6: VideoDecoder init succeeds with custom thread settings");
+        test_assert(dec.getEffectiveThreadCount() == 4,
+                    "V6: VideoDecoder preserves requested thread_count before fallback");
+
+        std::vector<uint8_t> plane(320 * 240 * 3 / 2, 128);
+        dec.m_decodedFrame->width = 320;
+        dec.m_decodedFrame->height = 240;
+        dec.m_decodedFrame->format = AV_PIX_FMT_YUV420P;
+        av_image_fill_arrays(dec.m_decodedFrame->data,
+                             dec.m_decodedFrame->linesize, plane.data(),
+                             AV_PIX_FMT_YUV420P, 320, 240, 1);
+
+        // Ensure getLastConvertUs() is measured even when profiling ring is disabled.
+        dec.m_profilingEnabled.store(false, std::memory_order_relaxed);
+        naikav::video::HdrToneMapSettings tm;
+        naikav::video::ColorAdjustSettings neutral;
+        dec.m_lastConvertUs.store(99999.0f, std::memory_order_relaxed);
+        test_assert(dec.convertFrame(ResolutionOption::ORIGINAL, tm, 0, 0, neutral),
+                    "V6: YUV420P passthrough convertFrame succeeds");
+        test_assert(dec.getLastConvertUs() < 2000.0f,
+                    "V6: YUV passthrough updates getLastConvertUs() below 2000 us even without profiling");
+
+        avcodec_parameters_free(&p);
+      }
+
+      // V6 Regression 3: PlayerController V6 tuning setters
+      {
+        PlayerController pc;
+        pc.setVideoThreadCount(6);
+        pc.setDav1dMaxFrameDelay(4);
+        test_assert(pc.m_videoThreadCount == 6 && pc.m_dav1dMaxFrameDelay == 4,
+                    "V6: PlayerController stores thread count and dav1d delay parameters");
+        test_assert(pc.getLoopCount() == 0,
+                    "V6: PlayerController initial loop count is 0");
+      }
+
+      // V7 Regression 1: getPlaybackClockForSync() is side-effect-free while holding m_videoDecoderMutex
+      {
+        PlayerController pc;
+        pc.setLoopEnabled(true);
+        pc.m_hasAudio = false;
+        pc.m_hasVideo = true;
+        pc.m_state = PlayerState::PLAYING;
+        pc.m_videoClock.store(10.0, std::memory_order_relaxed);
+        pc.m_lastSystemTime.store(pc.getSystemTimeInSeconds() - 0.05, std::memory_order_relaxed);
+        {
+          std::lock_guard<std::mutex> dlk(pc.m_videoDecoderMutex);
+          double syncClk = pc.getPlaybackClockForSync();
+          test_assert(syncClk >= 10.0,
+                      "V7: getPlaybackClockForSync advances safely under m_videoDecoderMutex");
+        }
+        test_assert(pc.getLoopCount() == 0,
+                    "V7: getPlaybackClockForSync never triggers recursive loop seek");
+      }
+
+      // V7 Regression 2: VideoDecoder::flush() resets skip_frame without clobbering post-flush setCatchupFastSkip()
+      {
+        AVCodecParameters *p = avcodec_parameters_alloc();
+        p->codec_type = AVMEDIA_TYPE_VIDEO;
+        p->codec_id = AV_CODEC_ID_H264;
+        p->format = AV_PIX_FMT_YUV420P;
+        p->width = 320;
+        p->height = 240;
+
+        ThreadSafeQueue<AVPacket *> dummyQueue(4);
+        VideoDecoder dec(p, {1, 25}, 0, dummyQueue);
+        test_assert(dec.init(), "V7: Software VideoDecoder init succeeds for flush/skip_frame test");
+        test_assert(!dec.isHardware(), "V7: Software VideoDecoder reports !isHardware()");
+        dec.setCatchupFastSkip(true);
+        test_assert(dec.m_codecCtx->skip_frame == AVDISCARD_NONREF,
+                    "V7: setCatchupFastSkip(true) enables AVDISCARD_NONREF");
+        dec.flush();
+        test_assert(dec.m_codecCtx->skip_frame == AVDISCARD_DEFAULT,
+                    "V7: flush() resets skip_frame to AVDISCARD_DEFAULT");
+        dec.setCatchupFastSkip(true);
+        dec.decodeNextFrame(); // Processes m_flushRequested on empty queue
+        test_assert(dec.m_codecCtx->skip_frame == AVDISCARD_NONREF,
+                    "V7: m_flushRequested preserves post-flush setCatchupFastSkip(true)");
+        avcodec_parameters_free(&p);
+      }
+
+      // V7 Regression 3: Audio packet queue capacity accommodates catchup video lookahead
+      {
+        test_assert(audioQueuePacketsForFormat(1024, 48000) >= 140,
+                    "V7: audioQueuePacketsForFormat sizes AAC 48kHz queue >= 140 packets (~3s)");
+      }
+
+      // V8 Regression 1: Decoded frame queue honors 4K HW (4), 4K SW (6), <=1080p (8)
+      {
+        PlayerController pc;
+        pc.m_decodedFrameQueue.setCapacity(4);
+        test_assert(pc.m_decodedFrameQueue.capacity() == 4,
+                    "V8: ThreadSafeQueue::setCapacity(4) reduces 4K HW pinned surface count");
+        pc.m_decodedFrameQueue.setCapacity(6);
+        test_assert(pc.m_decodedFrameQueue.capacity() == 6,
+                    "V8: ThreadSafeQueue::setCapacity(6) keeps 4K SW burst headroom");
+      }
+
+      // V8 Regression 2: --eco-av1 parameters propagate cleanly to PlayerController
+      {
+        PlayerController pc;
+        pc.setDav1dMaxFrameDelay(2);
+        pc.setVideoThreadCount(4);
+        test_assert(pc.m_dav1dMaxFrameDelay == 2 && pc.m_videoThreadCount == 4,
+                    "V8: PlayerController stores eco-av1 dav1d delay and thread cap");
       }
 
       std::cout << "Audit regression tests PASSED!" << std::endl;

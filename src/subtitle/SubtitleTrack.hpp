@@ -2,7 +2,6 @@
 
 #include <string>
 #include <vector>
-#include <cstdint>
 #include <algorithm>
 #include <cctype>
 
@@ -13,7 +12,6 @@ struct SubtitleEvent {
     double startPts = 0.0; // Start timestamp in seconds
     double endPts = 0.0;   // End timestamp in seconds
     std::string text;      // Cleaned, human-readable display text
-    std::string rawAss;    // Original raw ASS/SSA markup (if available)
 
     bool isActive(double pts) const {
         return pts >= startPts && pts <= endPts;

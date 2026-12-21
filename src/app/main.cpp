@@ -1,10 +1,14 @@
 #define SDL_MAIN_HANDLED
+#include "app/BenchmarkPipeline.hpp"
 #include "core/LocalPathGuard.hpp"
 #include "player/PlayerController.hpp"
 #include "playlist/MediaFileFilter.hpp"
 #include "ui/PlayerUI.hpp"
 #include "video/ColorAdjust.hpp"
 #include "video/FrameExporter.hpp"
+#ifdef _WIN32
+#include "video/D3D11VideoProcessor.hpp"
+#endif
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
 #include <imgui.h>
@@ -19,9 +23,14 @@
 #include <nfd.hpp>
 #include <algorithm>
 #include <cctype>
+#include <chrono>
+#include <cmath>
 #include <csignal>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <numeric>
+#include <sstream>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -274,6 +283,98 @@ std::string openNativeFolderDialog(SDL_Window *window) {
 }
 
 
+static std::string jsonEscape(const std::string &s) {
+  std::string out;
+  out.reserve(s.size() + 8);
+  for (unsigned char c : s) {
+    switch (c) {
+    case '"':
+      out += "\\\"";
+      break;
+    case '\\':
+      out += "\\\\";
+      break;
+    case '\b':
+      out += "\\b";
+      break;
+    case '\f':
+      out += "\\f";
+      break;
+    case '\n':
+      out += "\\n";
+      break;
+    case '\r':
+      out += "\\r";
+      break;
+    case '\t':
+      out += "\\t";
+      break;
+    default:
+      if (c < 0x20) {
+        char buf[8];
+        std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned int>(c));
+        out += buf;
+      } else {
+        out.push_back(static_cast<char>(c));
+      }
+      break;
+    }
+  }
+  return out;
+}
+
+struct BenchStatsSummary {
+  size_t count = 0;
+  double mean = 0.0;
+  double median = 0.0;
+  double min = 0.0;
+  double max = 0.0;
+  double stdev = 0.0;
+  double p95 = 0.0;
+  double p99 = 0.0;
+};
+
+static BenchStatsSummary computeBenchStats(std::vector<double> vals) {
+  BenchStatsSummary s;
+  if (vals.empty()) {
+    return s;
+  }
+  s.count = vals.size();
+  double sum = std::accumulate(vals.begin(), vals.end(), 0.0);
+  s.mean = sum / static_cast<double>(s.count);
+  double sqSum = 0.0;
+  for (double v : vals) {
+    double d = v - s.mean;
+    sqSum += d * d;
+  }
+  s.stdev = std::sqrt(sqSum / static_cast<double>(s.count));
+  std::sort(vals.begin(), vals.end());
+  s.min = vals.front();
+  s.max = vals.back();
+  auto pct = [&](double p) -> double {
+    if (vals.size() == 1)
+      return vals[0];
+    double idx = p * static_cast<double>(vals.size() - 1);
+    size_t lo = static_cast<size_t>(std::floor(idx));
+    size_t hi = static_cast<size_t>(std::ceil(idx));
+    double frac = idx - static_cast<double>(lo);
+    return vals[lo] + (vals[hi] - vals[lo]) * frac;
+  };
+  s.median = pct(0.50);
+  s.p95 = pct(0.95);
+  s.p99 = pct(0.99);
+  return s;
+}
+
+static std::string formatStatsJson(const BenchStatsSummary &s) {
+  std::ostringstream os;
+  os << "{\"count\":" << s.count << ",\"mean\":" << s.mean
+     << ",\"median\":" << s.median << ",\"min\":" << s.min
+     << ",\"max\":" << s.max << ",\"stdev\":" << s.stdev
+     << ",\"p95\":" << s.p95 << ",\"p99\":" << s.p99 << "}";
+  return os.str();
+}
+
 static SDL_Colorspace getSDLColorspace(const AVFrame *frame) {
   if (!frame)
     return SDL_COLORSPACE_UNKNOWN;
@@ -286,7 +387,9 @@ static SDL_Colorspace getSDLColorspace(const AVFrame *frame) {
   // primaries and re-encoded with the BT.709 OETF, so the only sensible
   // tag is plain sRGB -- anything else asks the GPU to convert a signal
   // that is already in the display's space.
-  if (frame->format == AV_PIX_FMT_RGB24) {
+  if (frame->format == AV_PIX_FMT_RGB24 ||
+      frame->format == AV_PIX_FMT_RGBA ||
+      frame->format == AV_PIX_FMT_BGRA) {
     return SDL_COLORSPACE_SRGB;
   }
 
@@ -366,11 +469,65 @@ int main(int argc, char *argv[]) {
   // against the caller's working directory before installed mode switches CWD
   // to the per-user AppData folder.
   bool metricsEnabled = false;
+  bool forceSoftware = false;
+  bool startFullscreen = false;
+  bool quitOnEof = false;
+  double benchDurationSec = 0.0;
+  double benchWarmupSec = 0.0;
+  std::vector<double> benchSeekTargets;
+  int requestedWinWidth = 1024;
+  int requestedWinHeight = 576;
+  std::string benchOutPath;
+  std::string benchPipelineMode = "playback";
+  std::string benchLoopMode = "auto";
+  std::string benchTraceOutPath;
+  int videoThreads = 0;
+  int dav1dMaxFrameDelay = -1;
+  bool ecoAv1 = false;
   std::string mediaPath = "";
   for (int i = 1; i < argc; ++i) {
     std::string arg = argv[i];
     if (arg == "--metrics") {
       metricsEnabled = true;
+    } else if (arg == "--software" || arg == "--no-hwdec") {
+      forceSoftware = true;
+    } else if (arg == "--fullscreen") {
+      startFullscreen = true;
+    } else if (arg == "--quit-on-eof") {
+      quitOnEof = true;
+    } else if (arg == "--bench-duration" && i + 1 < argc) {
+      benchDurationSec = (std::max)(0.0, std::atof(argv[++i]));
+    } else if (arg == "--bench-warmup" && i + 1 < argc) {
+      benchWarmupSec = (std::max)(0.0, std::atof(argv[++i]));
+    } else if (arg == "--bench-seek" && i + 1 < argc) {
+      std::string raw = argv[++i];
+      std::stringstream ss(raw);
+      std::string tok;
+      while (std::getline(ss, tok, ',')) {
+        if (!tok.empty()) {
+          benchSeekTargets.push_back((std::max)(0.0, std::atof(tok.c_str())));
+        }
+      }
+    } else if (arg == "--bench-out" && i + 1 < argc) {
+      benchOutPath = argv[++i];
+    } else if (arg == "--bench-pipeline-mode" && i + 1 < argc) {
+      benchPipelineMode = argv[++i];
+    } else if (arg == "--bench-loop-mode" && i + 1 < argc) {
+      benchLoopMode = argv[++i];
+    } else if (arg == "--bench-trace-out" && i + 1 < argc) {
+      benchTraceOutPath = argv[++i];
+    } else if (arg == "--video-threads" && i + 1 < argc) {
+      videoThreads = (std::max)(0, std::atoi(argv[++i]));
+    } else if (arg == "--dav1d-delay" && i + 1 < argc) {
+      dav1dMaxFrameDelay = std::atoi(argv[++i]);
+    } else if (arg == "--eco-av1") {
+      ecoAv1 = true;
+    } else if (arg == "--window-size" && i + 1 < argc) {
+      int rw = 0, rh = 0;
+      if (std::sscanf(argv[++i], "%dx%d", &rw, &rh) == 2 && rw >= 320 && rh >= 240) {
+        requestedWinWidth = rw;
+        requestedWinHeight = rh;
+      }
     } else if (arg == "--console") {
       // Already consumed before SDL initialization above (Windows only).
       // Still matched here so it is never mistaken for the media path by
@@ -380,6 +537,9 @@ int main(int argc, char *argv[]) {
     } else if (mediaPath.empty()) {
       mediaPath = arg;
     }
+  }
+  if (forceSoftware) {
+    g_disableHardwareDecoders = true;
   }
 
 #ifdef _WIN32
@@ -440,11 +600,13 @@ int main(int argc, char *argv[]) {
   // width at 95% of the window, and at 960 that capped the bar below the
   // width its right-hand group (resolution / EQ / mute / volume) needs,
   // leaving the volume slider crowded against the edge.
-  int winWidth = 1024;
-  int winHeight = 576;
-  SDL_Window *window =
-      SDL_CreateWindow("NaikAVPlayer", winWidth, winHeight,
-                       SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+  int winWidth = requestedWinWidth;
+  int winHeight = requestedWinHeight;
+  SDL_WindowFlags winFlags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
+  if (startFullscreen) {
+    winFlags |= SDL_WINDOW_FULLSCREEN;
+  }
+  SDL_Window *window = SDL_CreateWindow("NaikAVPlayer", winWidth, winHeight, winFlags);
 
   if (!window) {
     std::cerr << "Error: Could not create SDL3 Window: " << SDL_GetError()
@@ -491,6 +653,23 @@ int main(int argc, char *argv[]) {
   }
   SDL_SetRenderVSync(renderer, 1); // Enable VSync
 
+  const auto *rendererFormats = static_cast<const SDL_PixelFormat *>(
+      SDL_GetPointerProperty(SDL_GetRendererProperties(renderer),
+                             SDL_PROP_RENDERER_TEXTURE_FORMATS_POINTER,
+                             nullptr));
+  bool rendererSupportsRgba32 = false;
+  bool rendererSupportsP010 = false;
+  if (rendererFormats) {
+    for (const SDL_PixelFormat *pf = rendererFormats;
+         *pf != SDL_PIXELFORMAT_UNKNOWN; ++pf) {
+      if (*pf == SDL_PIXELFORMAT_RGBA32) {
+        rendererSupportsRgba32 = true;
+      } else if (*pf == SDL_PIXELFORMAT_P010) {
+        rendererSupportsP010 = true;
+      }
+    }
+  }
+
   // Setup Dear ImGui context
   IMGUI_CHECKVERSION();
   ImGui::CreateContext();
@@ -506,6 +685,24 @@ int main(int argc, char *argv[]) {
 
   // Initialize player modules
   PlayerController controller;
+  controller.setPreferRgba32(rendererSupportsRgba32);
+  controller.setNativeP010Supported(rendererSupportsP010);
+#ifdef _WIN32
+  naikav::video::D3D11VideoProcessor d3d11Processor;
+  if (d3d11Processor.init(renderer)) {
+    controller.setGpuShaderToneMapEnabled(true);
+    if (!forceSoftware) {
+      auto lockPtr = d3d11Processor.sharedLock();
+      controller.setGpuZeroCopyEnabled(true);
+      controller.setExternalD3d11Device(
+          d3d11Processor.device(),
+          &naikav::video::D3D11SharedDeviceLock::lockCallback,
+          &naikav::video::D3D11SharedDeviceLock::unlockCallback,
+          lockPtr.get(),
+          lockPtr);
+    }
+  }
+#endif
   PlayerUI playerUI(controller);
   playerUI.init();
 
@@ -526,15 +723,100 @@ int main(int argc, char *argv[]) {
   // Enable drag and drop events
   SDL_SetEventEnabled(SDL_EVENT_DROP_FILE, true);
 
+  const bool benchEnabled = !benchOutPath.empty();
+  if (benchEnabled && !mediaPath.empty() &&
+      (benchPipelineMode == "demux" || benchPipelineMode == "decode" ||
+       benchPipelineMode == "convert" || benchPipelineMode == "upload")) {
+    if (benchPipelineMode == "upload") {
+      SDL_SetRenderVSync(renderer, 0);
+    }
+    const char *isoRndName = SDL_GetRendererName(renderer);
+    int isoRc = naikav::bench::runIsolatedPipelineBench(
+        benchPipelineMode, mediaPath, benchOutPath, benchWarmupSec,
+        benchDurationSec, benchLoopMode == "once", videoThreads,
+        dav1dMaxFrameDelay, forceSoftware, renderer,
+        isoRndName ? std::string(isoRndName) : std::string("unknown")
+#ifdef _WIN32
+        ,
+        &d3d11Processor, rendererSupportsP010
+#endif
+    );
+#ifdef _WIN32
+    d3d11Processor.shutdown();
+#endif
+    ImGui_ImplSDLRenderer3_Shutdown();
+    ImGui_ImplSDL3_Shutdown();
+    ImGui::DestroyContext();
+#ifdef _WIN32
+    SetThreadExecutionState(ES_CONTINUOUS);
+#endif
+    SDL_EnableScreenSaver();
+    SDL_DestroyRenderer(renderer);
+    SDL_DestroyWindow(window);
+    SDL_Quit();
+    return isoRc;
+  }
+
+  const bool renderUnpacedMode = (benchPipelineMode == "render");
+  if (renderUnpacedMode) {
+    SDL_SetRenderVSync(renderer, 0);
+  }
+
+  if (ecoAv1) {
+    if (dav1dMaxFrameDelay < 0) {
+      dav1dMaxFrameDelay = 2;
+    }
+    if (videoThreads == 0) {
+      const unsigned hw = std::thread::hardware_concurrency();
+      videoThreads = (hw >= 4u) ? static_cast<int>((std::max)(2u, hw / 2u)) : 0;
+    }
+  }
+  controller.setVideoThreadCount(videoThreads);
+  controller.setDav1dMaxFrameDelay(dav1dMaxFrameDelay);
+
   // Apply CLI flags and open initial media if supplied above.
   if (metricsEnabled) {
     controller.getPipelineMetrics().setProfilingEnabled(true);
     playerUI.setDiagnosticsVisible(true);
+  } else if (benchEnabled) {
+    controller.getPipelineMetrics().setProfilingEnabled(true);
+    controller.setResolutionOption(ResolutionOption::ORIGINAL);
+    controller.setHdrToneMapEnabled(true);
+    controller.setColorAdjustSettings(naikav::video::ColorAdjustSettings{});
   }
 
+  std::ofstream benchTraceFile;
+  if (benchEnabled && !benchTraceOutPath.empty()) {
+    std::error_code tec;
+    std::filesystem::path tfp(benchTraceOutPath);
+    if (tfp.has_parent_path()) {
+      std::filesystem::create_directories(tfp.parent_path(), tec);
+    }
+    benchTraceFile.open(benchTraceOutPath);
+  }
+
+  const auto benchOpenStart = std::chrono::steady_clock::now();
+  double benchOpenInitMs = -1.0;
+  bool benchOpenSucceeded = false;
   if (!mediaPath.empty()) {
     if (controller.openFile(mediaPath)) {
+      benchOpenSucceeded = true;
+      if (renderUnpacedMode) {
+        controller.selectAudioTrack(-1);
+      }
+      if (benchLoopMode == "loop") {
+        controller.setLoopEnabled(true);
+      } else if (benchLoopMode == "once") {
+        controller.setLoopEnabled(false);
+        quitOnEof = true;
+      } else if (benchEnabled && benchDurationSec > 0.0 &&
+                 controller.getDuration() > 0.0 &&
+                 (benchWarmupSec + benchDurationSec) > (controller.getDuration() - 0.5)) {
+        controller.setLoopEnabled(true);
+      }
       controller.play();
+      benchOpenInitMs = std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() - benchOpenStart).count();
     } else {
       // Never fail silently: the welcome screen staying up with no
       // explanation is indistinguishable from the player being broken,
@@ -545,8 +827,88 @@ int main(int argc, char *argv[]) {
     }
   }
 
+  double benchStartupLatencyMs = -1.0;
+  bool benchFirstFrameSeen = false;
+  bool benchWarmupStarted = false;
+  std::chrono::steady_clock::time_point benchSteadyStart;
+  std::chrono::steady_clock::time_point benchPrevFramePresent;
+  bool benchHasPrevFramePresent = false;
+  uint64_t benchFramesPresentedTotal = 0;
+  uint64_t benchFramesPresentedSteady = 0;
+  uint64_t benchDropsAtWarmupEnd = 0;
+  uint64_t benchWarmupDecoded = 0;
+  uint64_t benchWarmupDropsLate = 0;
+  uint64_t benchWarmupDropsSupersede = 0;
+  uint64_t benchWarmupDropsOverflow = 0;
+  uint64_t benchWarmupDropsConvertFail = 0;
+  uint64_t benchWarmupStaleSeek = 0;
+  uint64_t benchWarmupDiscardedCatchup = 0;
+  uint64_t benchWarmupDiscardedSeek = 0;
+  uint64_t benchWarmupDiscardedShutdown = 0;
+  uint64_t benchWarmupPending = 0;
+  bool benchDropsCaptured = false;
+  bool currentFramePresented = false;
+  std::vector<double> benchFrameTimesMs;
+  std::vector<double> benchUploadTimesMs;
+  std::vector<double> benchPresentTimesMs;
+  std::vector<double> benchAvDriftMs;
+  std::vector<double> benchDecodeTimesMs;
+  std::vector<double> benchDecodeSubmitTimesMs;
+  std::vector<double> benchQueueWaitTimesMs;
+  std::vector<double> benchConvertTimesMs;
+  std::vector<double> benchDemuxTimesUs;
+  std::string benchLastOutputPixFmt = "unknown";
+  bool benchUsedZeroCopy = false;
+  size_t benchSeekIndex = 0;
+  bool benchSeekInFlight = false;
+  std::chrono::steady_clock::time_point benchSeekStart;
+  std::vector<double> benchSeekLatenciesMs;
+  uint64_t benchBufferingEvents = 0;
+  double benchBufferingDurationMs = 0.0;
+  bool benchInBuffering = false;
+  std::chrono::steady_clock::time_point benchBufferStart;
+  std::chrono::steady_clock::time_point benchLastVideoFrameAt;
+  bool benchHasLastVideoFrameAt = false;
+
+  struct BenchSecondBucket {
+    int tSec = 0;
+    bool steady = false;
+    double fps = 0.0;
+    double decodedFps = 0.0;
+    uint64_t dropsDelta = 0;
+    uint64_t dropsLate = 0;
+    uint64_t dropsSupersede = 0;
+    uint64_t dropsOverflow = 0;
+    double decodeP50Ms = 0.0;
+    double convertP50Ms = 0.0;
+    double uploadP50Ms = 0.0;
+    double presentP50Ms = 0.0;
+    double ftP95Ms = 0.0;
+    double ftP99Ms = 0.0;
+    int pktQueue = 0;
+    int frameQueue = 0;
+    double avDriftMs = 0.0;
+    uint64_t bufferingEvents = 0;
+  };
+  std::vector<BenchSecondBucket> benchTimeSeries1s;
+  std::chrono::steady_clock::time_point benchBucketStart = benchOpenStart;
+  uint64_t benchBucketFramesPresented = 0;
+  uint64_t benchBucketPrevDropsTotal = 0;
+  uint64_t benchBucketPrevDropsLate = 0;
+  uint64_t benchBucketPrevDropsSupersede = 0;
+  uint64_t benchBucketPrevDropsOverflow = 0;
+  std::vector<double> benchBucketDecodeMs;
+  std::vector<double> benchBucketConvertMs;
+  std::vector<double> benchBucketUploadMs;
+  std::vector<double> benchBucketPresentMs;
+  std::vector<double> benchBucketFtMs;
+  std::vector<double> benchBucketAvMs;
+  auto benchLastPacingTime = std::chrono::steady_clock::now();
+  uint64_t benchLastSampledUploadCounter = 0;
+
   // Video texture parameters
   SDL_Texture *videoTexture = nullptr;
+  bool videoTextureOwnedByProcessor = false;
   int texWidth = 0;
   int texHeight = 0;
   SDL_PixelFormat texFormat = SDL_PIXELFORMAT_UNKNOWN;
@@ -559,6 +921,22 @@ int main(int argc, char *argv[]) {
   bool isCursorHidden = false;
   double lastMouseActivityTime = 0.0;
 
+  size_t benchPrevDecodeHead = 0;
+  size_t benchPrevDecodeSubmitHead = 0;
+  size_t benchPrevQueueWaitHead = 0;
+  size_t benchPrevConvertHead = 0;
+  size_t benchPrevDemuxHead = 0;
+  uint64_t benchFramesAtSeekStart = 0;
+  const char *rendererNamePtr = SDL_GetRendererName(renderer);
+  const std::string benchRendererName = rendererNamePtr ? std::string(rendererNamePtr) : std::string("unknown");
+#ifdef _WIN32
+  // Keep UI/VSync presentation thread responsive under heavy 8-thread
+  // software decoding (e.g. 4K60 AV1 libdav1d) so upload copies are not stalled.
+  SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+  SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
+#endif
+  SDL_DisableScreenSaver();
+
   std::cout << "Application loop started. Press Space to pause, Left/Right "
                "arrow keys to seek 10s."
             << std::endl;
@@ -567,8 +945,13 @@ int main(int argc, char *argv[]) {
   // isSignalQuitRequested() is a hardcoded `return false` stub on Windows
   // (only POSIX gets real signal-handling via g_signalQuit) -- always-true
   // here is intentional cross-platform behavior, not a bug.
+  bool d3d11DirectActive = false;
+  double lastPresentWallSecs = -1.0;
+
   while (!quit && !isSignalQuitRequested()) {
     double currentSecs = SDL_GetTicks() / 1000.0;
+    bool uiEventThisIter = false;
+    bool videoUpdatedThisIter = false;
 
     // The whole per-frame body is guarded: PlayerController::openFile()
     // (reached below from drag & drop) recreates decode threads and
@@ -587,6 +970,7 @@ int main(int argc, char *argv[]) {
     // previous one (previously: only the last dropped file "won").
     std::vector<std::string> droppedPaths;
     while (SDL_PollEvent(&event)) {
+      uiEventThisIter = true;
       ImGui_ImplSDL3_ProcessEvent(&event);
 
       // Notify UI of mouse, keyboard or wheel events to prevent auto-hiding
@@ -605,6 +989,27 @@ int main(int argc, char *argv[]) {
 
       if (event.type == SDL_EVENT_QUIT) {
         quit = true;
+      } else if (event.type == SDL_EVENT_RENDER_DEVICE_LOST) {
+#ifdef _WIN32
+        std::cerr << "[SDL] SDL_EVENT_RENDER_DEVICE_LOST received" << std::endl;
+        d3d11Processor.abandonOnDeviceLost();
+        d3d11DirectActive = false;
+        controller.setGpuZeroCopyEnabled(false);
+        controller.setGpuShaderToneMapEnabled(false);
+        videoTexture = nullptr;
+        videoTextureOwnedByProcessor = false;
+#endif
+      } else if (event.type == SDL_EVENT_RENDER_DEVICE_RESET) {
+#ifdef _WIN32
+        std::cerr << "[SDL] SDL_EVENT_RENDER_DEVICE_RESET received" << std::endl;
+        videoTexture = nullptr;
+        videoTextureOwnedByProcessor = false;
+        d3d11DirectActive = false;
+        d3d11Processor.abandonOnDeviceLost();
+        if (d3d11Processor.init(renderer)) {
+          controller.setGpuShaderToneMapEnabled(true);
+        }
+#endif
       } else if (event.type == SDL_EVENT_WINDOW_RESIZED) {
         winWidth = event.window.data1;
         winHeight = event.window.data2;
@@ -762,6 +1167,7 @@ int main(int argc, char *argv[]) {
     if (!isCursorHidden && !io.WantCaptureMouse && (currentSecs - lastMouseActivityTime > 2.5)) {
       SDL_HideCursor();
       isCursorHidden = true;
+      uiEventThisIter = true;
     }
 
 
@@ -778,11 +1184,16 @@ int main(int argc, char *argv[]) {
     controller.pollPlaylistAutoAdvance();
 
     // 2. Decode Video Frames & Synchronize to Master Clock
+    uint64_t benchThisUploadUs = 0;
     if (controller.hasVideo()) {
       if (controller.hasSeeked()) {
         if (currentFrame.frame) {
+          if (!currentFramePresented) {
+            controller.getPipelineMetrics().m_discardedSeekCount.fetch_add(1, std::memory_order_relaxed);
+          }
           av_frame_free(&currentFrame.frame);
         }
+        currentFramePresented = false;
         controller.clearSeeked();
       }
 
@@ -794,18 +1205,38 @@ int main(int argc, char *argv[]) {
 
       DecodedFrame targetFrame;
       bool hasTarget = false;
+      int supersededThisTick = 0;
 
       while (true) {
+        if (renderUnpacedMode && hasTarget) {
+          break;
+        }
+        if (hasTarget && !renderUnpacedMode && !seekCatchup) {
+          const double lateSec = timeNow - targetFrame.pts;
+          const size_t qSize = controller.getDecodedFrameQueue().size();
+          // Smooth pacing <= 28 ms; 28-50 ms preserve >= 1 queued frame to prevent
+          // 29/30 FPS VSync beat-aliasing; above 50 ms drain all stale frames to
+          // shed GPU upload load and clamp A/V lag under heavy bursts (P95 < 50 ms).
+          if ((lateSec <= 0.028) ||
+              (lateSec <= 0.050 && (qSize < 2 || supersededThisTick >= 1)) ||
+              (lateSec > 0.050 && qSize == 0)) {
+            break;
+          }
+        }
         DecodedFrame nextFrame;
         if (!controller.getDecodedFrameQueue().peek(nextFrame)) {
           break; // Queue is empty
         }
 
         // Present the frame when its PTS is <= current playback time.
-        // Exception: if we don't have any frame displayed yet and we are paused
-        // (OPENED/PAUSED), we allow popping the first frame even if its PTS is
-        // slightly in the future to show a first frame.
-        if (nextFrame.pts > timeNow && !seekCatchup) {
+        // When picking the first frame for this VSync slot (!hasTarget),
+        // allow a small half-refresh presentation lead (~half frame interval,
+        // capped at 8.5 ms) so 59.94/60 fps playback on a 60 Hz display does not
+        // beat-skip every 3rd VSync when the audio clock steps by 10-21 ms.
+        const double srcFps = controller.getVideoFrameRate();
+        const double frameInterval = (srcFps > 1.0) ? (1.0 / srcFps) : (1.0 / 60.0);
+        const double leadSec = !hasTarget ? (std::min)(0.0085, frameInterval * 0.52) : 0.0;
+        if (!renderUnpacedMode && nextFrame.pts > timeNow + leadSec && !seekCatchup) {
           if (!currentFrame.frame && !hasTarget) {
             // Allow popping the first frame whenever no frame is currently displayed (e.g. after seek or loop)
           } else {
@@ -815,51 +1246,208 @@ int main(int argc, char *argv[]) {
 
         DecodedFrame poppedFrame;
         if (controller.getDecodedFrameQueue().pop(poppedFrame)) {
+          if (poppedFrame.enqueueTime.time_since_epoch().count() > 0) {
+            const float qwUs = static_cast<float>(
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - poppedFrame.enqueueTime).count());
+            controller.getPipelineMetrics().recordFrameQueueWait(qwUs);
+          }
           if (hasTarget && targetFrame.frame) {
+            if (benchTraceFile.is_open()) {
+              const double msNow = std::chrono::duration<double, std::milli>(
+                  std::chrono::steady_clock::now() - benchOpenStart).count();
+              benchTraceFile << "{\"id\":" << targetFrame.frameId
+                             << ",\"pts\":" << targetFrame.pts
+                             << ",\"t_ms\":" << msNow
+                             << ",\"audio_s\":" << timeNow
+                             << ",\"dec_ms\":" << (targetFrame.decodeUs / 1000.0)
+                             << ",\"sub_ms\":" << (targetFrame.decodeSubmitUs / 1000.0)
+                             << ",\"disp\":\"render_supersede\"}\n";
+            }
             av_frame_free(&targetFrame.frame);
             controller.getPipelineMetrics().m_framesDroppedCount.fetch_add(1, std::memory_order_relaxed);
+            controller.getPipelineMetrics().m_dropReasonRenderSupersede.fetch_add(1, std::memory_order_relaxed);
+            supersededThisTick++;
           }
           targetFrame = poppedFrame;
           hasTarget = true;
         }
       }
 
+      bool benchPresentedThisIter = false;
       bool shouldUpdateTexture = false;
       if (hasTarget) {
         if (currentFrame.frame) {
+          if (!currentFramePresented) {
+            controller.getPipelineMetrics().m_framesDroppedCount.fetch_add(1, std::memory_order_relaxed);
+            controller.getPipelineMetrics().m_dropReasonRenderSupersede.fetch_add(1, std::memory_order_relaxed);
+          }
           av_frame_free(&currentFrame.frame);
         }
         currentFrame = targetFrame;
+        currentFramePresented = false;
         shouldUpdateTexture = true;
       }
 
       if (currentFrame.frame && currentFrame.frame->data[0]) {
+        bool tryGpuProcessor = false;
+#ifdef _WIN32
+        if (d3d11Processor.isReady()) {
+          const int fmt = currentFrame.frame->format;
+          const bool isHdrOrColor =
+              (currentFrame.toneMap.transfer != naikav::video::HdrTransfer::None) ||
+              !currentFrame.toneMap.colorAdjust.isNeutral();
+          const bool gpu10Bit =
+              (fmt == AV_PIX_FMT_YUV420P10LE) ||
+              (fmt == AV_PIX_FMT_P010LE && !rendererSupportsP010);
+          const bool largeSwPlanar =
+              (currentFrame.width >= 2560 || currentFrame.height >= 1440) &&
+              (fmt == AV_PIX_FMT_YUV420P || fmt == AV_PIX_FMT_YUVJ420P);
+          if (fmt == AV_PIX_FMT_D3D11) {
+            tryGpuProcessor = true;
+          } else if ((isHdrOrColor || gpu10Bit || largeSwPlanar) &&
+                     (fmt == AV_PIX_FMT_YUV420P10LE || fmt == AV_PIX_FMT_P010LE ||
+                      fmt == AV_PIX_FMT_NV12 || fmt == AV_PIX_FMT_YUV420P ||
+                      fmt == AV_PIX_FMT_YUVJ420P)) {
+            tryGpuProcessor = true;
+          }
+        }
+#endif
+
+        if (tryGpuProcessor) {
+#ifdef _WIN32
+          if (shouldUpdateTexture) {
+            if (controller.getPipelineMetrics().m_profilingEnabled.load(std::memory_order_relaxed)) {
+              const double benchAvOffsetMs = (currentFrame.pts - timeNow) * 1000.0;
+              controller.getPipelineMetrics().m_avClockOffsetMs.record(static_cast<float>(benchAvOffsetMs));
+            }
+            auto now = std::chrono::steady_clock::now();
+            if (controller.getState() == PlayerState::PLAYING) {
+              uint64_t pacingUs = std::chrono::duration_cast<std::chrono::microseconds>(now - benchLastPacingTime).count();
+              if (pacingUs < 1000000) {
+                controller.setFramePacingUs(pacingUs);
+              }
+            }
+            benchLastPacingTime = now;
+
+            auto renderStart = std::chrono::steady_clock::now();
+            naikav::video::D3D11RenderParams gpuParams{};
+            gpuParams.hdrTransfer = currentFrame.toneMap.transfer;
+            gpuParams.srcPeakNits = currentFrame.toneMap.srcPeakNits;
+            gpuParams.dstPeakNits = currentFrame.toneMap.dstPeakNits;
+            gpuParams.colorAdjust = currentFrame.toneMap.colorAdjust;
+            int dstW = (currentFrame.targetWidth > 0) ? currentFrame.targetWidth : currentFrame.width;
+            int dstH = (currentFrame.targetHeight > 0) ? currentFrame.targetHeight : currentFrame.height;
+            int rendOutW = 0, rendOutH = 0;
+            if (SDL_GetCurrentRenderOutputSize(renderer, &rendOutW, &rendOutH) &&
+                rendOutW > 0 && rendOutH > 0 && (dstW > rendOutW || dstH > rendOutH)) {
+              const double scale = (std::min)(
+                  static_cast<double>(rendOutW) / static_cast<double>(dstW),
+                  static_cast<double>(rendOutH) / static_cast<double>(dstH));
+              dstW = (std::max)(2, static_cast<int>(std::lround(dstW * scale)) & ~1);
+              dstH = (std::max)(2, static_cast<int>(std::lround(dstH * scale)) & ~1);
+            }
+            gpuParams.targetWidth = dstW;
+            gpuParams.targetHeight = dstH;
+
+            SDL_Texture *gpuTex = nullptr;
+            int gpuW = 0;
+            int gpuH = 0;
+            if (d3d11Processor.uploadFrameForShader(currentFrame.frame, gpuParams, gpuTex, gpuW, gpuH)) {
+              if (videoTexture && !videoTextureOwnedByProcessor) {
+                SDL_DestroyTexture(videoTexture);
+              }
+              videoTextureOwnedByProcessor = true;
+              if (gpuTex) {
+                videoTexture = gpuTex;
+                d3d11DirectActive = false;
+                texWidth = gpuW;
+                texHeight = gpuH;
+              } else {
+                videoTexture = nullptr;
+                d3d11DirectActive = true;
+                texWidth = (currentFrame.width > 0) ? currentFrame.width : gpuW;
+                texHeight = (currentFrame.height > 0) ? currentFrame.height : gpuH;
+              }
+              texFormat = SDL_PIXELFORMAT_BGRA32;
+              texColorspace = SDL_COLORSPACE_SRGB;
+              videoUpdatedThisIter = true;
+
+              auto renderEnd = std::chrono::steady_clock::now();
+              uint64_t renderUs = std::chrono::duration_cast<std::chrono::microseconds>(renderEnd - renderStart).count();
+              benchThisUploadUs = renderUs;
+              benchPresentedThisIter = true;
+              controller.setVideoRenderTimeUs(renderUs);
+              if (controller.getPipelineMetrics().m_profilingEnabled.load(std::memory_order_relaxed)) {
+                controller.getPipelineMetrics().m_uploadTimeUs.record(static_cast<float>(renderUs));
+              }
+              if (benchEnabled) {
+                if (currentFrame.frame->format == AV_PIX_FMT_D3D11) {
+                  benchUsedZeroCopy = true;
+                }
+                benchLastOutputPixFmt = (currentFrame.frame->format == AV_PIX_FMT_D3D11 &&
+                                         gpuParams.hdrTransfer == naikav::video::HdrTransfer::None &&
+                                         gpuParams.colorAdjust.isNeutral())
+                                            ? "d3d11_nv12"
+                                            : "d3d11_bgra32";
+              }
+              playerUI.registerVideoFrameRendered(currentSecs);
+            }
+          }
+#endif
+        } else {
+        d3d11DirectActive = false;
+#ifdef _WIN32
+        d3d11Processor.clearCachedShaderFrame();
+#endif
         SDL_PixelFormat targetFormat = SDL_PIXELFORMAT_IYUV;
         if (currentFrame.frame->format == AV_PIX_FMT_NV12) {
           targetFormat = SDL_PIXELFORMAT_NV12;
         } else if (currentFrame.frame->format == AV_PIX_FMT_NV21) {
           targetFormat = SDL_PIXELFORMAT_NV21;
+        } else if (currentFrame.frame->format == AV_PIX_FMT_P010LE) {
+          targetFormat = SDL_PIXELFORMAT_P010;
+        } else if (currentFrame.frame->format == AV_PIX_FMT_RGBA) {
+          // Tone mapped / adjusted frame in native GPU RGBA32 format, bypassing
+          // SDL3's CPU RGB24->RGBA32 fallback conversion.
+          targetFormat = SDL_PIXELFORMAT_RGBA32;
         } else if (currentFrame.frame->format == AV_PIX_FMT_RGB24) {
           // Tone mapped HDR: the decoder hands over packed RGB rather
           // than YUV, so the frame skips the GPU's YUV conversion
           // entirely instead of being packed back into YUV first.
           targetFormat = SDL_PIXELFORMAT_RGB24;
         }
+        if (benchEnabled) {
+          const char *pf = av_get_pix_fmt_name(static_cast<AVPixelFormat>(currentFrame.frame->format));
+          if (pf) {
+            benchLastOutputPixFmt = pf;
+          }
+        }
 
         SDL_Colorspace colorspace = getSDLColorspace(currentFrame.frame);
+
+        if (videoTextureOwnedByProcessor) {
+          videoTexture = nullptr;
+          videoTextureOwnedByProcessor = false;
+          texWidth = 0;
+          texHeight = 0;
+          texFormat = SDL_PIXELFORMAT_UNKNOWN;
+          texColorspace = SDL_COLORSPACE_UNKNOWN;
+        }
 
         // Re-create video display texture if dimensions, pixel format, or
         // colorspace changed
         if (!videoTexture || texWidth != currentFrame.width ||
             texHeight != currentFrame.height || texFormat != targetFormat ||
             texColorspace != colorspace) {
-          if (videoTexture) {
+          if (videoTexture && !videoTextureOwnedByProcessor) {
             SDL_DestroyTexture(videoTexture);
           }
           texWidth = currentFrame.width;
           texHeight = currentFrame.height;
           texFormat = targetFormat;
           texColorspace = colorspace;
+          videoTextureOwnedByProcessor = false;
 
           SDL_PropertiesID props = SDL_CreateProperties();
           SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_FORMAT_NUMBER,
@@ -882,29 +1470,30 @@ int main(int argc, char *argv[]) {
 
         if (shouldUpdateTexture) {
           if (controller.getPipelineMetrics().m_profilingEnabled.load(std::memory_order_relaxed)) {
-            float offsetMs = static_cast<float>((currentFrame.pts - timeNow) * 1000.0);
-            controller.getPipelineMetrics().m_avClockOffsetMs.record(offsetMs);
+            const double benchAvOffsetMs = (currentFrame.pts - timeNow) * 1000.0;
+            controller.getPipelineMetrics().m_avClockOffsetMs.record(static_cast<float>(benchAvOffsetMs));
           }
           // Frame pacing: time elapsed since the last texture update
-          static auto lastFrameTime = std::chrono::steady_clock::now();
           auto now = std::chrono::steady_clock::now();
           if (controller.getState() == PlayerState::PLAYING) {
-            uint64_t pacingUs = std::chrono::duration_cast<std::chrono::microseconds>(now - lastFrameTime).count();
+            uint64_t pacingUs = std::chrono::duration_cast<std::chrono::microseconds>(now - benchLastPacingTime).count();
             // cap pacing to a reasonable value (e.g. 1 second) to prevent huge values after pausing/seeking
             if (pacingUs < 1000000) {
               controller.setFramePacingUs(pacingUs);
             }
           }
-          lastFrameTime = now;
+          benchLastPacingTime = now;
 
           auto renderStart = std::chrono::steady_clock::now();
           // Copy raw plane segments directly to GPU-mapped texture memory
-          if (texFormat == SDL_PIXELFORMAT_RGB24) {
+          if (texFormat == SDL_PIXELFORMAT_RGB24 ||
+              texFormat == SDL_PIXELFORMAT_RGBA32) {
             SDL_UpdateTexture(videoTexture, nullptr,
                               currentFrame.frame->data[0],
                               currentFrame.frame->linesize[0]);
           } else if (texFormat == SDL_PIXELFORMAT_NV12 ||
-                     texFormat == SDL_PIXELFORMAT_NV21) {
+                     texFormat == SDL_PIXELFORMAT_NV21 ||
+                     texFormat == SDL_PIXELFORMAT_P010) {
             SDL_UpdateNVTexture(
                 videoTexture, nullptr, currentFrame.frame->data[0],
                 currentFrame.frame->linesize[0], currentFrame.frame->data[1],
@@ -918,6 +1507,8 @@ int main(int argc, char *argv[]) {
           }
           auto renderEnd = std::chrono::steady_clock::now();
           uint64_t renderUs = std::chrono::duration_cast<std::chrono::microseconds>(renderEnd - renderStart).count();
+          benchThisUploadUs = renderUs;
+          benchPresentedThisIter = true;
           controller.setVideoRenderTimeUs(renderUs);
           if (controller.getPipelineMetrics().m_profilingEnabled.load(std::memory_order_relaxed)) {
             controller.getPipelineMetrics().m_uploadTimeUs.record(static_cast<float>(renderUs));
@@ -925,12 +1516,48 @@ int main(int argc, char *argv[]) {
 
           playerUI.registerVideoFrameRendered(currentSecs);
         }
+        }
+      }
+
+      if (benchPresentedThisIter) {
+        videoUpdatedThisIter = true;
+      }
+      if (benchEnabled) {
+        const auto nowTp = std::chrono::steady_clock::now();
+        if (benchPresentedThisIter) {
+          benchFramesPresentedTotal++;
+          benchLastVideoFrameAt = nowTp;
+          benchHasLastVideoFrameAt = true;
+          if (benchInBuffering) {
+            benchBufferingDurationMs += std::chrono::duration<double, std::milli>(nowTp - benchBufferStart).count();
+            benchInBuffering = false;
+          }
+        } else if (benchFirstFrameSeen && controller.getState() == PlayerState::PLAYING &&
+                   !controller.isSeeking() && !controller.isCatchingUp() && !controller.isEOF() &&
+                   controller.getVideoFrameQueueSize() == 0 && benchHasLastVideoFrameAt) {
+          double srcFps = controller.getVideoFrameRate();
+          double expectedMs = (srcFps > 1.0) ? (1000.0 / srcFps) : 33.33;
+          double gapMs = std::chrono::duration<double, std::milli>(nowTp - benchLastVideoFrameAt).count();
+          if (!benchInBuffering && gapMs > (std::max)(100.0, expectedMs * 2.5)) {
+            benchInBuffering = true;
+            benchBufferStart = benchLastVideoFrameAt;
+            benchBufferingEvents++;
+          }
+        }
+        (void)benchThisUploadUs;
       }
     } else {
       // Cleanup video texture and frame if player is stopped/uninitialized
+      d3d11DirectActive = false;
+#ifdef _WIN32
+      d3d11Processor.clearCachedShaderFrame();
+#endif
       if (videoTexture) {
-        SDL_DestroyTexture(videoTexture);
+        if (!videoTextureOwnedByProcessor) {
+          SDL_DestroyTexture(videoTexture);
+        }
         videoTexture = nullptr;
+        videoTextureOwnedByProcessor = false;
         texWidth = 0;
         texHeight = 0;
         texFormat = SDL_PIXELFORMAT_UNKNOWN;
@@ -941,88 +1568,350 @@ int main(int argc, char *argv[]) {
       }
     }
 
-    // Tell the decoder how big the picture is actually being drawn, so an
-    // HDR source is not tone mapped at a resolution this window cannot
-    // show. The renderer's output size, not winWidth/winHeight: those are
-    // in window points, and on a HiDPI display the backbuffer is larger.
-    // Cheap and lock-free, so it just runs every frame rather than being
-    // hung off resize events -- which would also miss display-scale
-    // changes and the initial size.
+    int rendOutW = winWidth;
+    int rendOutH = winHeight;
     {
       int outW = 0;
       int outH = 0;
-      if (SDL_GetCurrentRenderOutputSize(renderer, &outW, &outH)) {
+      if (SDL_GetCurrentRenderOutputSize(renderer, &outW, &outH) && outW > 0 && outH > 0) {
+        rendOutW = outW;
+        rendOutH = outH;
         controller.setDisplaySize(outW, outH);
       }
     }
 
-    // 3. Rendering Pipeline
-    SDL_SetRenderDrawColor(renderer, 15, 15, 17, 255); // Dark grey background
-    SDL_RenderClear(renderer);
+#ifdef _WIN32
+    const bool hasDirectGpu = d3d11DirectActive && d3d11Processor.hasCachedShaderFrame();
+#else
+    const bool hasDirectGpu = false;
+#endif
+    const bool hasRenderableVideo = ((videoTexture != nullptr) || hasDirectGpu) &&
+                                    (texWidth > 0 && texHeight > 0);
+    const auto pStateNow = controller.getState();
+    const bool doRenderAndPresent = !(
+        controller.hasVideo() &&
+        hasRenderableVideo &&
+        !videoUpdatedThisIter &&
+        !uiEventThisIter &&
+        !windowMinimized &&
+        !playerUI.hasActiveOverlay(currentSecs) &&
+        controller.getSelectedSubtitleTrack() < 0 &&
+        lastPresentWallSecs > 0.0 &&
+        ((pStateNow == PlayerState::PLAYING && (currentSecs - lastPresentWallSecs < 0.50)) ||
+         (pStateNow == PlayerState::PAUSED && (currentSecs - lastPresentWallSecs < 0.12))));
 
-    // A. Draw Centered Letterboxed Video Frame
-    if (videoTexture) {
-      // Apply GPU color modulation (white balance: temperature & tint)
-      // when eligible and not already folded into CPU software conversion or HDR tone mapping
-      const auto colorSettings = controller.getColorAdjustSettings();
-      const auto colorInfo = controller.getColorInfo();
-      if (!colorInfo.toneMapped && colorSettings.isGpuModulationEligible()) {
-        float rMod = 1.0f, gMod = 1.0f, bMod = 1.0f;
-        naikav::video::getGpuColorModulation(colorSettings, rMod, gMod, bMod);
-        SDL_SetTextureColorModFloat(videoTexture, rMod, gMod, bMod);
-      } else {
-        SDL_SetTextureColorModFloat(videoTexture, 1.0f, 1.0f, 1.0f);
-      }
-
-      SDL_FRect dstRect;
-      float windowAspect = static_cast<float>(winWidth) / winHeight;
-      float videoAspect = static_cast<float>(texWidth) / texHeight;
-
-      if (windowAspect > videoAspect) {
-        // Window is wider than video -> pillarbox (draw side bars)
-        dstRect.h = static_cast<float>(winHeight);
-        dstRect.w = winHeight * videoAspect;
-        dstRect.x = static_cast<float>(winWidth - dstRect.w) / 2.0f;
-        dstRect.y = 0.0f;
-      } else {
-        // Window is taller than video -> letterbox (draw top/bottom bars)
-        dstRect.w = static_cast<float>(winWidth);
-        dstRect.h = winWidth / videoAspect;
-        dstRect.x = 0.0f;
-        dstRect.y = static_cast<float>(winHeight - dstRect.h) / 2.0f;
-      }
-      SDL_RenderTexture(renderer, videoTexture, nullptr, &dstRect);
-    }
-
-    // B. Render Dear ImGui UI Overlay
-    ImGui_ImplSDLRenderer3_NewFrame();
-    ImGui_ImplSDL3_NewFrame();
-    ImGui::NewFrame();
-
-    playerUI.draw(winWidth, winHeight, currentSecs);
-
-    ImGui::Render();
-    ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), renderer);
-
-    // Display frame. Skipped while minimized: Windows throttles/blocks
-    // vsync Present() on an occluded swapchain, and letting that block
-    // this thread is what causes the slowdown/freeze while minimized
-    // and the multi-second catch-up after restoring (see comment above
-    // windowMinimized's declaration).
     auto presentStart = std::chrono::steady_clock::now();
-    if (!windowMinimized) {
-      SDL_RenderPresent(renderer);
+    if (doRenderAndPresent) {
+      // 3. Rendering Pipeline
+      SDL_FRect dstRect{0.0f, 0.0f, 0.0f, 0.0f};
+      bool coversWindow = false;
+      if (hasRenderableVideo && winWidth > 0 && winHeight > 0) {
+        float windowAspect = static_cast<float>(winWidth) / winHeight;
+        float videoAspect = static_cast<float>(texWidth) / texHeight;
+        if (windowAspect > videoAspect) {
+          dstRect.h = static_cast<float>(winHeight);
+          dstRect.w = winHeight * videoAspect;
+          dstRect.x = static_cast<float>(winWidth - dstRect.w) / 2.0f;
+          dstRect.y = 0.0f;
+        } else {
+          dstRect.w = static_cast<float>(winWidth);
+          dstRect.h = winWidth / videoAspect;
+          dstRect.x = 0.0f;
+          dstRect.y = static_cast<float>(winHeight - dstRect.h) / 2.0f;
+        }
+        coversWindow = (dstRect.x <= 0.5f && dstRect.y <= 0.5f &&
+                        dstRect.w >= static_cast<float>(winWidth) - 0.5f &&
+                        dstRect.h >= static_cast<float>(winHeight) - 0.5f);
+      }
+
+      if (!coversWindow) {
+        SDL_SetRenderDrawColor(renderer, 15, 15, 17, 255); // Dark grey background
+        SDL_RenderClear(renderer);
+      }
+
+      // A. Draw Centered Letterboxed Video Frame
+      if (hasRenderableVideo) {
+        bool drawnDirectly = false;
+#ifdef _WIN32
+        if (hasDirectGpu) {
+          if (coversWindow) {
+            // Ensure SDL binds mainRenderTargetView without an 8.3 MB fullscreen clear.
+            SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
+            SDL_FRect corner{0.0f, 0.0f, 1.0f, 1.0f};
+            SDL_RenderFillRect(renderer, &corner);
+          }
+          const float scaleX = (winWidth > 0) ? (static_cast<float>(rendOutW) / static_cast<float>(winWidth)) : 1.0f;
+          const float scaleY = (winHeight > 0) ? (static_cast<float>(rendOutH) / static_cast<float>(winHeight)) : 1.0f;
+          if (d3d11Processor.drawCachedToCurrentTarget(
+                  dstRect.x * scaleX, dstRect.y * scaleY,
+                  dstRect.w * scaleX, dstRect.h * scaleY)) {
+            drawnDirectly = true;
+          } else {
+            SDL_Texture *fbTex = nullptr;
+            int fbW = 0, fbH = 0;
+            if (d3d11Processor.renderCachedToShaderTexture(fbTex, fbW, fbH) && fbTex) {
+              SDL_RenderTexture(renderer, fbTex, nullptr, &dstRect);
+              drawnDirectly = true;
+            }
+          }
+        }
+#endif
+        if (!drawnDirectly && videoTexture) {
+          const auto colorSettings = controller.getColorAdjustSettings();
+          if (!videoTextureOwnedByProcessor &&
+              !controller.isLastFrameToneMapped() &&
+              colorSettings.isGpuModulationEligible()) {
+            float rMod = 1.0f, gMod = 1.0f, bMod = 1.0f;
+            naikav::video::getGpuColorModulation(colorSettings, rMod, gMod, bMod);
+            SDL_SetTextureColorModFloat(videoTexture, rMod, gMod, bMod);
+          } else {
+            SDL_SetTextureColorModFloat(videoTexture, 1.0f, 1.0f, 1.0f);
+          }
+          SDL_RenderTexture(renderer, videoTexture, nullptr, &dstRect);
+        }
+      }
+
+      // B. Render Dear ImGui UI Overlay
+      ImGui_ImplSDLRenderer3_NewFrame();
+      ImGui_ImplSDL3_NewFrame();
+      ImGui::NewFrame();
+
+      playerUI.draw(winWidth, winHeight, currentSecs);
+
+      ImGui::Render();
+      ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), renderer);
+
+      presentStart = std::chrono::steady_clock::now();
+      if (!windowMinimized) {
+        SDL_RenderPresent(renderer);
+        lastPresentWallSecs = static_cast<double>(SDL_GetTicks()) / 1000.0;
+        if (videoUpdatedThisIter) {
+          currentFramePresented = true;
+          controller.notifyFirstPostLoopFramePresented();
+          if (benchTraceFile.is_open()) {
+            const double msNow = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - benchOpenStart).count();
+            benchTraceFile << "{\"id\":" << currentFrame.frameId
+                           << ",\"pts\":" << currentFrame.pts
+                           << ",\"t_ms\":" << msNow
+                           << ",\"dec_ms\":" << (currentFrame.decodeUs / 1000.0)
+                           << ",\"sub_ms\":" << (currentFrame.decodeSubmitUs / 1000.0)
+                           << ",\"up_ms\":" << (static_cast<double>(benchThisUploadUs) / 1000.0)
+                           << ",\"disp\":\"presented\"}\n";
+          }
+        }
+      }
     }
     auto presentEnd = std::chrono::steady_clock::now();
-    uint64_t presentUs = std::chrono::duration_cast<std::chrono::microseconds>(presentEnd - presentStart).count();
-    controller.setPresentTimeUs(presentUs);
+    uint64_t presentUs = (doRenderAndPresent && !windowMinimized)
+        ? std::chrono::duration_cast<std::chrono::microseconds>(presentEnd - presentStart).count()
+        : 0;
+    if (doRenderAndPresent && !windowMinimized) {
+      controller.setPresentTimeUs(presentUs);
+    }
+
+    // Benchmark telemetry & automated termination
+    {
+      const double wallSinceOpenSec = std::chrono::duration<double>(presentEnd - benchOpenStart).count();
+      if (!benchFirstFrameSeen && controller.hasVideo() && currentFrame.frame && currentFrame.frame->data[0]) {
+        benchFirstFrameSeen = true;
+        benchStartupLatencyMs = std::chrono::duration<double, std::milli>(presentEnd - benchOpenStart).count();
+      }
+      if (benchSeekInFlight && !controller.isSeeking() && !controller.isCatchingUp() &&
+          benchFramesPresentedTotal > benchFramesAtSeekStart) {
+        benchSeekInFlight = false;
+        benchSeekLatenciesMs.push_back(
+            std::chrono::duration<double, std::milli>(presentEnd - benchSeekStart).count());
+        benchSeekIndex++;
+      }
+      if (benchEnabled) {
+        const bool inSteady = (wallSinceOpenSec >= benchWarmupSec) && benchFirstFrameSeen;
+        if (inSteady && !benchWarmupStarted) {
+          benchWarmupStarted = true;
+          benchSteadyStart = presentEnd;
+          benchLastSampledUploadCounter = benchFramesPresentedTotal;
+          const auto &pmW = controller.getPipelineMetrics();
+          benchDropsAtWarmupEnd = pmW.m_framesDroppedCount.load(std::memory_order_relaxed);
+          benchWarmupDecoded = pmW.m_framesDecodedCount.load(std::memory_order_relaxed);
+          benchWarmupDropsLate = pmW.m_dropReasonLateDecode.load(std::memory_order_relaxed);
+          benchWarmupDropsSupersede = pmW.m_dropReasonRenderSupersede.load(std::memory_order_relaxed);
+          benchWarmupDropsOverflow = pmW.m_dropReasonQueueOverflow.load(std::memory_order_relaxed);
+          benchWarmupDropsConvertFail = pmW.m_dropReasonConvertFail.load(std::memory_order_relaxed);
+          benchWarmupStaleSeek = pmW.m_dropReasonStaleSeek.load(std::memory_order_relaxed);
+          benchWarmupDiscardedCatchup = pmW.m_discardedCatchupCount.load(std::memory_order_relaxed);
+          benchWarmupDiscardedSeek = pmW.m_discardedSeekCount.load(std::memory_order_relaxed);
+          benchWarmupDiscardedShutdown = pmW.m_discardedShutdownCount.load(std::memory_order_relaxed);
+          benchWarmupPending = controller.getVideoFrameQueueSize() +
+                               ((currentFrame.frame && !currentFramePresented) ? 1ULL : 0ULL);
+          benchDropsCaptured = true;
+          benchPrevDecodeHead = pmW.m_decodeTimePerFrameUs.getHead();
+          benchPrevDecodeSubmitHead = pmW.m_decodeSubmitTimeUs.getHead();
+          benchPrevQueueWaitHead = pmW.m_frameQueueWaitUs.getHead();
+          benchPrevConvertHead = pmW.m_convertTimeUs.getHead();
+          benchPrevDemuxHead = pmW.m_demuxTimePerPacketUs.getHead();
+        }
+        auto drainRingNew = [](const MetricRing<256> &ring, size_t &prevHead,
+                               std::vector<double> *dstAll, std::vector<double> *dstBucket, double div) {
+          size_t cur = ring.getHead();
+          if (cur > prevHead) {
+            size_t count = std::min<size_t>(cur - prevHead, 256);
+            float tmp[256];
+            size_t got = ring.snapshot(tmp, count);
+            for (size_t k = 0; k < got; ++k) {
+              double val = static_cast<double>(tmp[k]) / div;
+              if (dstAll) dstAll->push_back(val);
+              if (dstBucket) dstBucket->push_back(val);
+            }
+            prevHead = cur;
+          }
+        };
+        const double presMsVal = static_cast<double>(presentUs) / 1000.0;
+        if (doRenderAndPresent && !windowMinimized) {
+          benchBucketPresentMs.push_back(presMsVal);
+        }
+
+        if (inSteady) {
+          if (doRenderAndPresent && !windowMinimized) {
+            benchPresentTimesMs.push_back(presMsVal);
+          }
+          drainRingNew(controller.getPipelineMetrics().m_decodeTimePerFrameUs, benchPrevDecodeHead, &benchDecodeTimesMs, &benchBucketDecodeMs, 1000.0);
+          drainRingNew(controller.getPipelineMetrics().m_decodeSubmitTimeUs, benchPrevDecodeSubmitHead, &benchDecodeSubmitTimesMs, nullptr, 1000.0);
+          drainRingNew(controller.getPipelineMetrics().m_frameQueueWaitUs, benchPrevQueueWaitHead, &benchQueueWaitTimesMs, nullptr, 1000.0);
+          drainRingNew(controller.getPipelineMetrics().m_convertTimeUs, benchPrevConvertHead, &benchConvertTimesMs, &benchBucketConvertMs, 1000.0);
+          drainRingNew(controller.getPipelineMetrics().m_demuxTimePerPacketUs, benchPrevDemuxHead, &benchDemuxTimesUs, nullptr, 1.0);
+        } else {
+          drainRingNew(controller.getPipelineMetrics().m_decodeTimePerFrameUs, benchPrevDecodeHead, nullptr, &benchBucketDecodeMs, 1000.0);
+          drainRingNew(controller.getPipelineMetrics().m_decodeSubmitTimeUs, benchPrevDecodeSubmitHead, nullptr, nullptr, 1000.0);
+          drainRingNew(controller.getPipelineMetrics().m_frameQueueWaitUs, benchPrevQueueWaitHead, nullptr, nullptr, 1000.0);
+          drainRingNew(controller.getPipelineMetrics().m_convertTimeUs, benchPrevConvertHead, nullptr, &benchBucketConvertMs, 1000.0);
+          drainRingNew(controller.getPipelineMetrics().m_demuxTimePerPacketUs, benchPrevDemuxHead, nullptr, nullptr, 1.0);
+        }
+
+        if (controller.hasVideo() && currentFrame.frame && currentFrame.frame->data[0]) {
+          uint64_t currentTotal = benchFramesPresentedTotal;
+          if (currentTotal > benchLastSampledUploadCounter) {
+            benchLastSampledUploadCounter = currentTotal;
+            benchBucketFramesPresented++;
+            const double upVal = controller.getVideoRenderTimeMs();
+            benchBucketUploadMs.push_back(upVal);
+            double ftMs = 0.0;
+            bool hasFt = false;
+            if (benchHasPrevFramePresent) {
+              ftMs = std::chrono::duration<double, std::milli>(presentEnd - benchPrevFramePresent).count();
+              hasFt = (ftMs < 2000.0);
+              if (hasFt) benchBucketFtMs.push_back(ftMs);
+            }
+            benchPrevFramePresent = presentEnd;
+            benchHasPrevFramePresent = true;
+            float latestOffset[1] = {0.0f};
+            if (controller.getPipelineMetrics().m_avClockOffsetMs.snapshot(latestOffset, 1) > 0) {
+              benchBucketAvMs.push_back(static_cast<double>(latestOffset[0]));
+              if (inSteady) benchAvDriftMs.push_back(static_cast<double>(latestOffset[0]));
+            }
+            if (inSteady) {
+              benchFramesPresentedSteady++;
+              benchUploadTimesMs.push_back(upVal);
+              if (hasFt) benchFrameTimesMs.push_back(ftMs);
+            }
+          }
+        }
+
+        // Flush 1-second time-series bucket
+        const double bucketSec = std::chrono::duration<double>(presentEnd - benchBucketStart).count();
+        if (bucketSec >= 1.0) {
+          const auto &pm = controller.getPipelineMetrics();
+          const uint64_t dTot = pm.m_framesDroppedCount.load(std::memory_order_relaxed);
+          const uint64_t dLate = pm.m_dropReasonLateDecode.load(std::memory_order_relaxed);
+          const uint64_t dSup = pm.m_dropReasonRenderSupersede.load(std::memory_order_relaxed);
+          const uint64_t dOvf = pm.m_dropReasonQueueOverflow.load(std::memory_order_relaxed);
+          BenchSecondBucket b;
+          b.tSec = static_cast<int>(std::llround(wallSinceOpenSec));
+          b.steady = inSteady;
+          b.fps = static_cast<double>(benchBucketFramesPresented) / bucketSec;
+          b.dropsDelta = dTot - benchBucketPrevDropsTotal;
+          b.decodedFps = static_cast<double>(benchBucketFramesPresented + b.dropsDelta) / bucketSec;
+          b.dropsLate = dLate - benchBucketPrevDropsLate;
+          b.dropsSupersede = dSup - benchBucketPrevDropsSupersede;
+          b.dropsOverflow = dOvf - benchBucketPrevDropsOverflow;
+          b.decodeP50Ms = computeBenchStats(benchBucketDecodeMs).median;
+          b.convertP50Ms = computeBenchStats(benchBucketConvertMs).median;
+          b.uploadP50Ms = computeBenchStats(benchBucketUploadMs).median;
+          b.presentP50Ms = computeBenchStats(benchBucketPresentMs).median;
+          const auto ftStats = computeBenchStats(benchBucketFtMs);
+          b.ftP95Ms = ftStats.p95;
+          b.ftP99Ms = ftStats.p99;
+          b.pktQueue = pm.m_videoPacketQueueDepth.load(std::memory_order_relaxed);
+          b.frameQueue = pm.m_decodedFrameQueueDepth.load(std::memory_order_relaxed);
+          b.avDriftMs = computeBenchStats(benchBucketAvMs).median;
+          b.bufferingEvents = benchBufferingEvents;
+          benchTimeSeries1s.push_back(b);
+
+          benchBucketStart = presentEnd;
+          benchBucketFramesPresented = 0;
+          benchBucketPrevDropsTotal = dTot;
+          benchBucketPrevDropsLate = dLate;
+          benchBucketPrevDropsSupersede = dSup;
+          benchBucketPrevDropsOverflow = dOvf;
+          benchBucketDecodeMs.clear();
+          benchBucketConvertMs.clear();
+          benchBucketUploadMs.clear();
+          benchBucketPresentMs.clear();
+          benchBucketFtMs.clear();
+          benchBucketAvMs.clear();
+        }
+
+        if (benchSeekIndex < benchSeekTargets.size() && !benchSeekInFlight &&
+            controller.getState() == PlayerState::PLAYING && benchFirstFrameSeen) {
+          const double minTrigger = 0.6 + static_cast<double>(benchSeekIndex) * 0.9;
+          if (wallSinceOpenSec >= minTrigger) {
+            benchSeekStart = std::chrono::steady_clock::now();
+            benchFramesAtSeekStart = benchFramesPresentedTotal;
+            controller.seek(benchSeekTargets[benchSeekIndex]);
+            benchSeekInFlight = true;
+          }
+        }
+      }
+      if (benchDurationSec > 0.0) {
+        const double steadySoFar = benchWarmupStarted
+            ? std::chrono::duration<double>(presentEnd - benchSteadyStart).count()
+            : 0.0;
+        const double hardMaxSec = benchWarmupSec + benchDurationSec + 20.0;
+        if ((benchWarmupStarted && steadySoFar >= benchDurationSec) || wallSinceOpenSec >= hardMaxSec) {
+          quit = true;
+        }
+      }
+      if (quitOnEof && controller.getState() == PlayerState::ENDED) {
+        quit = true;
+      }
+    }
 
     // Sleep to avoid pegging CPU when minimized or if VSync is disabled.
     // If VSync is enabled, SDL_RenderPresent blocks and rate-limits naturally,
     // so we do not sleep to avoid missing refresh boundaries.
     int vsync = 0;
     SDL_GetRenderVSync(renderer, &vsync);
-    if (windowMinimized || vsync <= 0) {
+    if (!doRenderAndPresent) {
+      if (!renderUnpacedMode) {
+        if (controller.getState() == PlayerState::PAUSED) {
+          SDL_Delay(10);
+        } else {
+          int idleMs = 2;
+          DecodedFrame upcomingFrame;
+          if (controller.getDecodedFrameQueue().peek(upcomingFrame)) {
+            const double srcFpsIdle = controller.getVideoFrameRate();
+            const double fiIdle = (srcFpsIdle > 1.0) ? (1.0 / srcFpsIdle) : (1.0 / 60.0);
+            const double leadIdle = (std::min)(0.0085, fiIdle * 0.52);
+            const double remMs = (upcomingFrame.pts - (controller.getPlaybackClockForSync() + leadIdle)) * 1000.0;
+            if (remMs > 3.0) {
+              idleMs = (std::min)(6, static_cast<int>(remMs - 2.0));
+            } else {
+              idleMs = 1;
+            }
+          }
+          SDL_Delay(static_cast<Uint32>(idleMs));
+        }
+      }
+    } else if (windowMinimized || (vsync <= 0 && !renderUnpacedMode)) {
       SDL_Delay(5);
     }
 
@@ -1035,19 +1924,219 @@ int main(int argc, char *argv[]) {
     }
   }
 
+  if (benchEnabled) {
+    const auto benchExitTp = std::chrono::steady_clock::now();
+    const double wallElapsedSec = std::chrono::duration<double>(benchExitTp - benchOpenStart).count();
+    const double steadyElapsedSec = benchWarmupStarted
+        ? std::chrono::duration<double>(benchExitTp - benchSteadyStart).count()
+        : 0.0;
+    const bool validMeasurement =
+        benchOpenSucceeded && benchWarmupStarted && (steadyElapsedSec >= 0.25) && (benchFramesPresentedSteady > 0);
+    const auto &pm = controller.getPipelineMetrics();
+    auto steadyDelta = [&](const std::atomic<uint64_t> &ctr, uint64_t warmupVal) -> uint64_t {
+      const uint64_t cur = ctr.load(std::memory_order_relaxed);
+      return (benchDropsCaptured && cur >= warmupVal) ? (cur - warmupVal) : cur;
+    };
+    const uint64_t totalDrops = pm.m_framesDroppedCount.load(std::memory_order_relaxed);
+    const uint64_t steadyLate = steadyDelta(pm.m_dropReasonLateDecode, benchWarmupDropsLate);
+    const uint64_t steadySupersede = steadyDelta(pm.m_dropReasonRenderSupersede, benchWarmupDropsSupersede);
+    const uint64_t steadyOverflow = steadyDelta(pm.m_dropReasonQueueOverflow, benchWarmupDropsOverflow);
+    const uint64_t steadyConvertFail = steadyDelta(pm.m_dropReasonConvertFail, benchWarmupDropsConvertFail);
+    const uint64_t steadyStaleSeek = steadyDelta(pm.m_dropReasonStaleSeek, benchWarmupStaleSeek);
+    const uint64_t steadyDiscardedCatchup = steadyDelta(pm.m_discardedCatchupCount, benchWarmupDiscardedCatchup);
+    const uint64_t steadyDiscardedSeek = steadyDelta(pm.m_discardedSeekCount, benchWarmupDiscardedSeek);
+    const uint64_t steadyDiscardedShutdown = steadyDelta(pm.m_discardedShutdownCount, benchWarmupDiscardedShutdown);
+    const uint64_t steadyDecodedFrames = steadyDelta(pm.m_framesDecodedCount, benchWarmupDecoded);
+    const uint64_t steadyPendingEnd = controller.getVideoFrameQueueSize() +
+                                      ((currentFrame.frame && !currentFramePresented) ? 1ULL : 0ULL);
+    const uint64_t steadyDrops = steadyLate + steadySupersede + steadyOverflow + steadyConvertFail;
+    const int64_t accountingExpected = static_cast<int64_t>(steadyDecodedFrames + benchWarmupPending);
+    const int64_t accountingAccounted = static_cast<int64_t>(
+        benchFramesPresentedSteady + steadyDrops + steadyStaleSeek +
+        steadyDiscardedCatchup + steadyDiscardedSeek + steadyDiscardedShutdown +
+        steadyPendingEnd);
+    const int64_t accountingDelta = accountingExpected - accountingAccounted;
+    const double sourceFps = controller.getVideoFrameRate();
+    const double steadyPresentedFps = validMeasurement
+        ? (static_cast<double>(benchFramesPresentedSteady) / steadyElapsedSec)
+        : 0.0;
+    const double steadyDecodedFps = validMeasurement
+        ? (static_cast<double>(steadyDecodedFrames) / steadyElapsedSec)
+        : 0.0;
+    const double expectedSteadyFrames = sourceFps > 0.0 ? sourceFps * steadyElapsedSec : static_cast<double>(benchFramesPresentedSteady);
+    const double dropPct = expectedSteadyFrames > 0.0
+        ? (static_cast<double>(steadyDrops) / (static_cast<double>(benchFramesPresentedSteady) + static_cast<double>(steadyDrops))) * 100.0
+        : 0.0;
+    const ColorPipelineInfo ci = controller.getColorInfo();
+
+    std::vector<double> seekSamplesMs = benchSeekLatenciesMs;
+    if (seekSamplesMs.empty()) {
+      float seekSnap[32];
+      size_t seekSnapCount = pm.m_seekLatencyMs.snapshot(seekSnap, 32);
+      for (size_t k = 0; k < seekSnapCount; ++k) {
+        seekSamplesMs.push_back(static_cast<double>(seekSnap[k]));
+      }
+    }
+    const double seekEndToEndMedian = seekSamplesMs.empty()
+        ? -1.0
+        : computeBenchStats(seekSamplesMs).median;
+
+    std::error_code ec;
+    std::filesystem::path outFsPath(benchOutPath);
+    if (outFsPath.has_parent_path()) {
+      std::filesystem::create_directories(outFsPath.parent_path(), ec);
+    }
+    std::ofstream bf(benchOutPath);
+    if (bf.is_open()) {
+      bf << "{\n"
+         << "  \"media_path\": \"" << jsonEscape(mediaPath) << "\",\n"
+         << "  \"pipeline_mode\": \"" << jsonEscape(benchPipelineMode) << "\",\n"
+         << "  \"open_succeeded\": " << (benchOpenSucceeded ? "true" : "false") << ",\n"
+         << "  \"valid_measurement\": " << (validMeasurement ? "true" : "false") << ",\n"
+         << "  \"force_software\": " << (forceSoftware ? "true" : "false") << ",\n"
+         << "  \"requested_mode\": \"" << (forceSoftware ? "software" : "default") << "\",\n"
+         << "  \"requested_threads\": " << videoThreads << ",\n"
+         << "  \"effective_threads\": " << controller.getVideoEffectiveThreadCount() << ",\n"
+         << "  \"dav1d_max_frame_delay\": " << dav1dMaxFrameDelay << ",\n"
+         << "  \"renderer_driver\": \"" << jsonEscape(benchRendererName) << "\",\n"
+         << "  \"video_codec\": \"" << jsonEscape(controller.getVideoCodecName()) << "\",\n"
+         << "  \"video_decoder\": \"" << jsonEscape(controller.getVideoDecoderName()) << "\",\n"
+         << "  \"is_hardware\": " << (controller.isVideoHardware() ? "true" : "false") << ",\n"
+         << "  \"zero_copy_rendering\": " << (benchUsedZeroCopy ? "true" : "false") << ",\n"
+         << "  \"source_pixel_format\": \"" << jsonEscape(controller.getVideoPixelFormat()) << "\",\n"
+         << "  \"output_pixel_format\": \"" << jsonEscape(benchLastOutputPixFmt) << "\",\n"
+         << "  \"audio_codec\": \"" << jsonEscape(controller.getAudioCodecName()) << "\",\n"
+         << "  \"video_width\": " << controller.getVideoWidth() << ",\n"
+         << "  \"video_height\": " << controller.getVideoHeight() << ",\n"
+         << "  \"playback_width\": " << controller.getPlaybackWidth() << ",\n"
+         << "  \"playback_height\": " << controller.getPlaybackHeight() << ",\n"
+         << "  \"window_width\": " << winWidth << ",\n"
+         << "  \"window_height\": " << winHeight << ",\n"
+         << "  \"hdr_type\": \"" << jsonEscape(ci.hdrType) << "\",\n"
+         << "  \"tone_mapped\": " << (ci.toneMapped ? "true" : "false") << ",\n"
+         << "  \"duration_s\": " << controller.getDuration() << ",\n"
+         << "  \"wall_elapsed_s\": " << wallElapsedSec << ",\n"
+         << "  \"warmup_s\": " << benchWarmupSec << ",\n"
+         << "  \"steady_state_s\": " << steadyElapsedSec << ",\n"
+         << "  \"startup_latency_ms\": " << benchStartupLatencyMs << ",\n"
+         << "  \"startup_breakdown\": {\"open_and_init_ms\":" << benchOpenInitMs
+         << ",\"first_frame_wait_ms\":"
+         << ((benchStartupLatencyMs >= 0.0 && benchOpenInitMs >= 0.0)
+                 ? (std::max)(0.0, benchStartupLatencyMs - benchOpenInitMs)
+                 : -1.0)
+         << "},\n"
+         << "  \"source_fps\": " << sourceFps << ",\n"
+         << "  \"presented_fps_steady\": " << (validMeasurement ? std::to_string(steadyPresentedFps) : "null") << ",\n"
+         << "  \"decoded_fps_steady\": " << (validMeasurement ? std::to_string(steadyDecodedFps) : "null") << ",\n"
+         << "  \"frames_presented_total\": " << benchFramesPresentedTotal << ",\n"
+         << "  \"frames_presented_steady\": " << benchFramesPresentedSteady << ",\n"
+         << "  \"frames_dropped_total\": " << totalDrops << ",\n"
+         << "  \"frames_dropped_steady\": " << steadyDrops << ",\n"
+         << "  \"dropped_frames_pct\": " << ((benchFramesPresentedSteady + steadyDrops) > 0 ? dropPct : 0.0) << ",\n"
+         << "  \"drop_reasons\": {\"late_decode\":" << steadyLate
+         << ",\"render_supersede\":" << steadySupersede
+         << ",\"queue_overflow\":" << steadyOverflow
+         << ",\"convert_fail\":" << steadyConvertFail
+         << ",\"stale_seek\":" << steadyStaleSeek << "},\n"
+         << "  \"frame_accounting\": {\"decoded\":" << steadyDecodedFrames
+         << ",\"pending_start\":" << benchWarmupPending
+         << ",\"presented\":" << benchFramesPresentedSteady
+         << ",\"dropped_late_decode\":" << steadyLate
+         << ",\"dropped_render_supersede\":" << steadySupersede
+         << ",\"dropped_queue_overflow\":" << steadyOverflow
+         << ",\"dropped_convert_fail\":" << steadyConvertFail
+         << ",\"discarded_stale_seek\":" << steadyStaleSeek
+         << ",\"discarded_catchup\":" << steadyDiscardedCatchup
+         << ",\"discarded_seek\":" << steadyDiscardedSeek
+         << ",\"discarded_shutdown\":" << steadyDiscardedShutdown
+         << ",\"pending_end\":" << steadyPendingEnd
+         << ",\"unaccounted_delta\":" << accountingDelta << "},\n"
+         << "  \"loop_count\": " << controller.getLoopCount() << ",\n"
+         << "  \"last_loop_latency_ms\": " << controller.getLastLoopLatencyMs() << ",\n"
+         << "  \"buffering_events\": " << benchBufferingEvents << ",\n"
+         << "  \"buffering_duration_ms\": " << benchBufferingDurationMs << ",\n"
+         << "  \"seek_end_to_end_ms\": " << seekEndToEndMedian << ",\n"
+         << "  \"audio_silence_injections\": " << controller.getAudioSilenceInjectionCount() << ",\n"
+         << "  \"frame_time_ms\": " << formatStatsJson(computeBenchStats(benchFrameTimesMs)) << ",\n"
+         << "  \"decode_submit_ms\": " << formatStatsJson(computeBenchStats(benchDecodeSubmitTimesMs)) << ",\n"
+         << "  \"decode_ms\": " << formatStatsJson(computeBenchStats(benchDecodeTimesMs)) << ",\n"
+         << "  \"decode_dequeue_ms\": " << formatStatsJson(computeBenchStats(benchDecodeTimesMs)) << ",\n"
+         << "  \"decode_is_async_dequeue\": " << ((!controller.isVideoHardware() && controller.getVideoEffectiveThreadCount() != 1) ? "true" : "false") << ",\n"
+         << "  \"queue_wait_ms\": " << formatStatsJson(computeBenchStats(benchQueueWaitTimesMs)) << ",\n"
+         << "  \"convert_ms\": " << formatStatsJson(computeBenchStats(benchConvertTimesMs)) << ",\n"
+         << "  \"upload_ms\": " << formatStatsJson(computeBenchStats(benchUploadTimesMs)) << ",\n"
+#ifdef _WIN32
+         << [&]() -> std::string {
+              auto up = d3d11Processor.getUploadProfile();
+              std::ostringstream oss;
+              oss << "  \"upload_breakdown\": {\"frames\":" << up.frames
+                  << ",\"map_ms\":" << up.mapMs
+                  << ",\"copy_ms\":" << up.copyMs
+                  << ",\"wait_ms\":" << up.waitMs
+                  << ",\"unmap_ms\":" << up.unmapMs
+                  << ",\"worker_ms\":" << up.workerMs << "},\n";
+              return oss.str();
+            }()
+#endif
+         << "  \"present_ms\": " << formatStatsJson(computeBenchStats(benchPresentTimesMs)) << ",\n"
+         << "  \"demux_us\": " << formatStatsJson(computeBenchStats(benchDemuxTimesUs)) << ",\n"
+         << "  \"av_drift_ms\": " << formatStatsJson(computeBenchStats(benchAvDriftMs)) << ",\n"
+         << [&]() -> std::string {
+              std::vector<double> absDrift;
+              absDrift.reserve(benchAvDriftMs.size());
+              for (double v : benchAvDriftMs) absDrift.push_back(std::fabs(v));
+              return std::string("  \"abs_av_drift_ms\": ") +
+                     formatStatsJson(computeBenchStats(std::move(absDrift))) + ",\n";
+            }()
+         << "  \"seek_latency_ms\": " << formatStatsJson(computeBenchStats(seekSamplesMs)) << ",\n"
+         << "  \"time_series_1s\": [";
+      for (size_t bi = 0; bi < benchTimeSeries1s.size(); ++bi) {
+        const auto &b = benchTimeSeries1s[bi];
+        if (bi > 0) bf << ",";
+        bf << "\n    {\"t_s\":" << b.tSec
+           << ",\"phase\":\"" << (b.steady ? "steady" : "warmup") << "\""
+           << ",\"fps\":" << b.fps
+           << ",\"decoded_fps\":" << b.decodedFps
+           << ",\"drops\":" << b.dropsDelta
+           << ",\"drops_late\":" << b.dropsLate
+           << ",\"drops_supersede\":" << b.dropsSupersede
+           << ",\"drops_overflow\":" << b.dropsOverflow
+           << ",\"decode_p50_ms\":" << b.decodeP50Ms
+           << ",\"convert_p50_ms\":" << b.convertP50Ms
+           << ",\"upload_p50_ms\":" << b.uploadP50Ms
+           << ",\"present_p50_ms\":" << b.presentP50Ms
+           << ",\"ft_p95_ms\":" << b.ftP95Ms
+           << ",\"ft_p99_ms\":" << b.ftP99Ms
+           << ",\"pkt_q\":" << b.pktQueue
+           << ",\"frame_q\":" << b.frameQueue
+           << ",\"av_drift_ms\":" << b.avDriftMs
+           << ",\"buffering_events\":" << b.bufferingEvents << "}";
+      }
+      bf << "\n  ]\n}\n";
+    }
+  }
+
   // 4. Cleanup resources on exit
-  if (videoTexture) {
+  if (videoTexture && !videoTextureOwnedByProcessor) {
     SDL_DestroyTexture(videoTexture);
   }
+  videoTexture = nullptr;
   if (currentFrame.frame) {
     av_frame_free(&currentFrame.frame);
   }
   controller.stop();
+#ifdef _WIN32
+  d3d11Processor.shutdown();
+#endif
 
   ImGui_ImplSDLRenderer3_Shutdown();
   ImGui_ImplSDL3_Shutdown();
   ImGui::DestroyContext();
 
+#ifdef _WIN32
+  SetThreadExecutionState(ES_CONTINUOUS);
+#endif
+  SDL_EnableScreenSaver();
   SDL_DestroyRenderer(renderer);
   SDL_DestroyWindow(window);
   SDL_Quit();

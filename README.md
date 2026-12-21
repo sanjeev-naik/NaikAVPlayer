@@ -59,8 +59,9 @@
 - **Studio DSP Chain:** Live-adjustable true parametric 5-band EQ (frequency, Q, and gain all independently adjustable per band), a noise gate/expander, a soft-knee full-band compressor plus an independent 3-band multiband compressor (two crossover-split bands, each with its own threshold/ratio), a Linkwitz-Riley bass-management crossover (LFE tone control by default, with an optional true bass-redirect mode that highpasses every other channel and sums exactly what was removed into the LFE channel), and a lookahead peak limiter (delay-line based, running after the crossover and outside the master bypass crossfade so the gain envelope reduces *ahead of* fast transients and bounds summed bass-redirect peaks). A left/right balance control and 9 presets (see below) round out the chain. Runs on an interleaved 32-bit float signal path (with 64-bit `double` biquad filter state) — every stage is a true no-op until explicitly configured.
 - **EBU R128 Loudness Normalization — Real-Time, Two-Pass, or Tag-Based:** Real-time integrated/momentary LUFS metering with a smoothed gain correction toward a configurable target. A file is also pre-scanned once (decode-only, no video, no device I/O) before playback starts and on seek, so the correct gain applies from the very first sample instead of ramping in — see `naikav::dsp::prescanIntegratedLufs()`. When a file already carries a ReplayGain or EBU R128 gain tag (`REPLAYGAIN_TRACK_GAIN`/`R128_TRACK_GAIN`, from taggers like `mp3gain`/`rsgain`/`loudgain` or the encoder itself), that's used instead — no decoding needed at all, and at least as accurate since it's exactly what already measured the whole file. See `naikav::dsp::readTaggedLoudnessAsLufs()`.
 - **Automatic Genre-Based Presets (opt-in):** When enabled, reads a file's genre tag on open and applies a matching preset (e.g. "Podcast"/"Speech" → Podcast, "Soundtrack" → Cinema) via simple keyword matching — see `naikav::dsp::presetForGenreTag()`.
-- **Dedicated Audio-Only Playback & Real-Time Visualizer:** Native, sample-accurate playback pipeline for audio-only formats (MP3, AAC, FLAC, OGG, WAV, etc.) with automatic exclusion of embedded album artwork (`AV_DISPOSITION_ATTACHED_PIC`) from the video pipeline. When an audio file is loaded, a hardware-accelerated, real-time reactive audio visualizer automatically takes over the main viewport with 4 visualization styles (Neon Equalizer Bars with falling peak physics and reflections, Smooth Flowing Waveform, Radial Audio Disc, and Mirrored Stereo Spectrum) and 4 color palettes (Cyberpunk, Sunset Fire, Mint Emerald, Electric Violet).
-- **Real-Time Spectrum Analyzer & Waveform Snapshots:** Opt-in FFT-based magnitude spectrum visualizer (`SpectrumAnalyzer`, 1024-point hand-rolled radix-2 FFT, Hann-windowed, frame-smoothed) and time-domain oscilloscope snapshotting reading the final post-DSP-chain signal — display only, never modifies the audio.
+- **Strict Offline-Only Media & Runtime Security:** Zero telemetry, zero analytics, and zero outbound network connections. `naikav::core::LocalPathGuard` (`src/core/LocalPathGuard.hpp`) rejects URI schemes (`scheme://`), `pipe:` pseudo-URIs, Windows UNC shares (`\\server\share`, `//server/share`, `\\?\UNC\...`), and Win32 device paths (`\\.\...`) across `Demuxer`, `LoudnessPrescan`, `SubtitleDecoder`, `PlaylistIO`, and CLI startup, while FFmpeg `protocol_whitelist` is restricted to `"file"`. On Windows, startup hardens DLL resolution (`SetDllDirectoryW(L"")` + `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32)`), disables ImGui's `Platform_OpenInShellFn` callback, and trims unused SDL3 subsystems (`Camera`, `Dialog`, `Tray`).
+- **Dedicated Audio-Only Playback & Real-Time Visualizer:** Native, sample-accurate playback pipeline for audio-only formats (MP3, AAC, FLAC, OGG, WAV, etc.) with automatic exclusion of embedded album artwork (`AV_DISPOSITION_ATTACHED_PIC`) from the video pipeline. When an audio file is loaded, `AudioDecoder::setVisualizerActive(true)` automatically engages `SpectrumAnalyzer` without toggling `spectrumAnalyzerEnabled`, and a hardware-accelerated reactive audio visualizer takes over the main viewport with 4 visualization styles (Neon Equalizer Bars with falling peak physics and reflections, Smooth Flowing Waveform, Radial Audio Disc, and Mirrored Stereo Spectrum) and 4 color palettes (Cyberpunk, Sunset Fire, Mint Emerald, Electric Violet).
+- **Real-Time Spectrum Analyzer & Waveform Snapshots:** Live FFT-based magnitude spectrum visualizer (`SpectrumAnalyzer`, 1024-point hand-rolled radix-2 FFT, Hann-windowed, frame-smoothed) and time-domain oscilloscope snapshotting reading the final post-DSP-chain signal — automatically active on audio-only playback and opt-in (`spectrumAnalyzerEnabled`) in the Audio Processing panel (`A`) during video playback; display only, never modifies the audio.
 - **High-Quality Resampling & Dither:** libsoxr resampling engine (in place of swresample's default), with a user-facing Low/Medium/High/Very High quality selector (soxr's `precision` bits-of-precision option), plus triangular (TPDF) dither applied only at the final truncation. Resampler buffering latency is handled explicitly, so raising the quality tier never trades clean audio for precision.
 - **Audio Underrun Instrumentation:** Always-on counters (M10-M12) track how often the SDL audio callback has to emit silence because no samples were available — the direct, quantitative measure of playback glitching, and the signal `SDL_GetAudioStreamQueued()` cannot provide in this architecture. A standalone smoke test (`tests/audio_underrun_smoke.cpp`) drives the real audio path against a real file and attributes any underrun to a specific cause.
 - **Selectable Output Format & Device:** 16-bit integer (default), 32-bit integer, or 32-bit float device output (the internal pipeline is always float — 32-bit float skips dithering/truncation entirely), and a playback device picker (`AudioDecoder::enumeratePlaybackDeviceNames()`) instead of always using the OS default device.
@@ -89,16 +90,18 @@ Sources are grouped by subsystem under `src/`, and headers are included by that 
 
 ```text
 src/
-├── app/       main.cpp — entry point, SDL window/event loop, render loop, CLI flags
+├── app/       main.cpp, resource.rc, app.manifest — entry point, SDL window/event loop, render loop, CLI flags, Win32 DLL hardening & icon/manifest
 ├── audio/     AudioDecoder.{hpp,cpp}, AudioTrack.hpp — decode, resample, SDL callback, track models, output selectors
 │   └── dsp/   header-only DSP module (see Audio DSP & Loudness Pipeline below)
-├── core/      ThreadSafeQueue.hpp, MetricRing.hpp, PipelineMetrics.hpp, FFmpegCompat.hpp
-├── media/     Demuxer.{hpp,cpp} — packet reading, multi-stream track enumeration and routing
+├── core/      ThreadSafeQueue.hpp, MetricRing.hpp, PipelineMetrics.hpp, FFmpegCompat.hpp, LocalPathGuard.hpp
+├── media/     Demuxer.{hpp,cpp} — local-only packet reading, multi-stream track enumeration and routing
 ├── player/    PlayerController.{hpp,cpp} — state machine, track switching, seeking, settings persistence
 ├── playlist/  header-only Playlist module (queue, repeat/shuffle, M3U8 I/O — see Playlist & Auto-Advance below)
 ├── subtitle/  SubtitleDecoder.{hpp,cpp}, SubtitleTrack.hpp — decoding, parsing, sync, sanitization
 ├── ui/        PlayerUI.{hpp,cpp} — ImGui controls dock, diagnostics HUD, audio panel, subtitle overlay
 └── video/     VideoDecoder.{hpp,cpp}, ToneMapper.hpp, ColorAdjust.hpp, FrameExporter.hpp — HW/SW decode, frame conversion, HDR→SDR tone mapping, picture adjustment, PNG screenshot export
+
+installer/     Package.wxs, CustomUI.wxs, NaikMsiHelper.{cpp,def}, assets/ — WiX Toolset v5 Windows x64 MSI installer
 ```
 
 
@@ -177,7 +180,7 @@ src/
 
   The audio queue is counted in packets but what matters is the *time* it holds, and that varies by two orders of magnitude between codecs: an AAC packet is ~23 ms, a TrueHD access unit under 1 ms. So a file **with video** sizes this queue by the clock rather than by a packet count: `audioQueuePacketsForFormat()` asks for however many packets hold three seconds of *this* stream's audio, from the samples-per-packet the decoder declares, bounded to 150–4000. It has to buffer audio through the startup preroll without the demuxer blocking here and starving video of the very packets the preroll is waiting for — and a flat 150 packets is three seconds of AAC but only ~125 ms of TrueHD. Ordinary codecs therefore land on the 150 floor, exactly the bound that has always shipped, which matters because the demuxer's backpressure against this queue is load-bearing. An **audio-only** file keeps the floor unconditionally: it never prerolls, and buffering that far ahead would let the demuxer swallow a short file whole and report end-of-stream while playback is still paused at the start.
 - **Video Decoder Thread**: Background worker thread that pops packets from the video queue, decodes them (via hardware or software fallback), and pushes converted frames into the bounded `m_decodedFrameQueue` (capacity: 8 frames), using the same bounded-wait backpressure. A frame more than 100 ms behind the clock is dropped here — *before* the conversion that would be wasted on it — but only while the packet queue is actually backed up, which is what distinguishes a pipeline that has fallen behind from one that is merely being fed at real time (see [Startup Preroll and A/V Sync](#startup-preroll-and-av-sync)).
-- **Audio Decoding**: Executed sample-accurately inside the SDL3 Audio Stream callback thread. It pulls packets from the audio queue, decodes them, resamples to the output layout/rate as interleaved float (`swr_convert`, libsoxr engine), runs the DSP chain and loudness normalization in place, then dithers and truncates to the device's 16-bit format — see [Audio DSP & Loudness Pipeline](#audio-dsp--loudness-pipeline) below.
+- **Audio Decoding**: Executed sample-accurately inside the SDL3 Audio Stream callback thread. It pulls packets from the audio queue, decodes them, resamples to the output layout/rate as interleaved float (`swr_convert`, libsoxr engine), runs the DSP chain and loudness normalization in place, then applies TPDF dither and converts to the configured device format (16-bit int, 32-bit int, or lossless 32-bit float) — see [Audio DSP & Loudness Pipeline](#audio-dsp--loudness-pipeline) below.
 - **Subtitle Decoder & Parser**: Handles container-embedded subtitle streams via FFmpeg decoders and standalone external files (`.srt`, `.vtt`, `.ass`, `.ssa`, `.sub`) parsed directly into in-memory timed events.
 - **Main / Render Thread**: Dequeues decoded frames from `m_decodedFrameQueue` whose PTS matches the master clock time, matches active subtitle events against playback PTS + delay offset, uploads to the SDL streaming texture, and renders the Dear ImGui interface overlay. It also publishes the renderer's output size back to the controller every frame, which is what lets the HDR path avoid tone mapping more pixels than the window can show. The texture is planar YUV for the zero-copy SDR path and RGB24 for tone-mapped HDR.
 
@@ -206,8 +209,9 @@ RGB24, tagged BT.709 / sRGB — uploaded straight to an RGB streaming texture
 - **Vectorised where it counts:** the per-pixel loop is compiled twice -- once baseline, once for AVX2 -- and selected at runtime, so the binary still runs on machines without AVX2. Worth about 20% of the conversion (77 ms to 62 ms on a native 4K frame). FMA is deliberately left off: contracting the HLG OOTF's multiply-adds changed its rounding, and the two paths are verified byte-identical for both PQ and HLG instead.
 - **Tables, not transcendentals:** every scalar stage (both EOTFs, the tone curve, the OETF) is precomputed into a lookup table once per `(transfer, source peak, target peak)` combination — in practice once per file. The per-pixel path is table reads plus a 3×3 matrix, with no `pow`, `exp` or `sqrt` in it.
 - **Scaling happens first:** the conversion to RGB48 also does the resolution scaling, so selecting a lower playback resolution shrinks the tone mapping work rather than adding to it. The kernel follows the direction of the resample — bilinear at native size (where the only thing being resampled is chroma), an area average when downscaling, bicubic when upscaling.
-- **No detour through YUV:** the mapper writes RGB24 and the renderer uploads it as an RGB texture. Packing it back into YUV420P purely so the GPU could convert it to RGB again cost a third full-frame pass — 47 ms per 4K frame — for a picture identical either way.
-- **Threaded on both sides:** the unpack is built with `sws_alloc_context()` and driven through `sws_scale_frame()`, because that is the only path on which swscale will slice a conversion across cores. Left single-threaded it ran 95 ms on a 4K frame, more than the tone mapper it feeds.
+- **No detour through YUV:** the mapper writes RGB24 (or native GPU `RGBA32` when the SDL3 renderer supports it, avoiding SDL's internal CPU `RGB24 -> RGBA32` conversion) directly. On 10-bit `P010LE` and `YUV420P10LE` HDR frames, `ToneMapper::processYuv10()` fuses chroma/luma unpacking and downscaling directly into the tone-mapping pass, bypassing `libswscale` and the intermediate `RGB48` buffer entirely while reusing persistent threads in `FrameWorkerPool` and pooled frame buffers via `AVBufferPool`.
+
+- **Threaded on both sides:** fallback scaling and colour-adjustment unpacks use `sws_alloc_context()` with `threads = 0` driven through `sws_scale_frame()`, so `swscale` slices conversions across cores rather than stalling single-threaded at 4K.
 - **Never more work than the frame budget allows:** when the measured conversion overruns the source's frame interval, the tone-mapping target is shrunk a step at a time and restored once it fits again (`AdaptiveToneMapScale`), reacting within three frames and recovering over about two seconds. This is what makes software-decoded 4K60 playable at all: with the CPU already spent on AV1 decode, the fixed-size mapping overran the 16.7 ms budget, frames arrived late and were dropped in bursts, and delivery swung between 10 and 44 fps with 200 ms gaps -- visible as flashing rather than as a low frame rate. Adapting holds 40-59 fps instead. Content with headroom never leaves full size.
 - **Never more pixels than the window shows:** the tone-mapping target is capped to the renderer's output size (`capToDisplaySize()`), preserving aspect ratio and only ever downscaling. Mapping a 4K frame for a 1024x576 window meant doing seven times the work the letterbox blit immediately threw away. The display box is rounded up to a multiple of 64 px so that dragging a window edge does not reallocate the pipeline on every pixel of the drag. This applies to the HDR path only — the SDR path still honours the resolution selector exactly.
 - **Metadata recovered whatever the decoder:** mastering-display luminance and MaxCLL usually arrive as frame side data from the decoder's SEI parsing, which hardware decoders do not do. The values are therefore looked for in three places in order -- the frame, the stream header, and failing both a one-time software decode of a single frame at open (`Demuxer::probeHdrMetadata()`). The last is what Matroska needs: it commonly carries no stream-level copy, so a 4K HDR MKV played on the GPU would otherwise have nothing at all to tone map from and would silently use the generic default.
@@ -264,7 +268,7 @@ This matters more than a startup detail because the offset it prevents is perman
 The audio packet queue is sized to make the wait possible: capacity is counted in packets but what matters is the time it holds, and that varies by two orders of magnitude between codecs (an AAC packet is ~23 ms, a TrueHD access unit under 1 ms), so a file with video gets as many packets as it takes to hold three seconds of its own audio. Too small, and the demuxer blocks on audio during the preroll and starves video of the very packets it is waiting for.
 
 #### Dynamic Hardware Decoder Fallback
-At initialization, the video decoder queries native hardware codecs (`h264_d3d11va`, `h264_dxva2`, `h264_qsv`, `h264_cuvid` on Windows; `h264_vaapi`, `h264_v4l2m2m` on Linux). If hardware initialization fails or encounters runtime frame mapping errors (e.g. running inside headless or virtualized environments), the system intercepts the error, releases the hardware context, configures software `h264`, and resubmits pending packets seamlessly.
+At initialization, the video decoder probes native `AVHWDeviceContext` + `get_format` backends (`D3D11VA`/`DXVA2` on Windows with `ID3D11VideoDevice` profile checking, `VAAPI`/`DRM` on Linux) alongside codec-specific accelerators (`*_qsv`, `*_cuvid`, `*_amf`, `*_v4l2m2m`) across H.264, HEVC (8/10-bit), VP9, and AV1. On Windows, vendor accelerators with fast surface readback (`QSV`/`CUVID`/`AMF`) are prioritized before `D3D11VA`/`DXVA2` fallback, while SDR `P010LE` passes through natively when `SDL_PIXELFORMAT_P010` is supported. If hardware initialization fails or encounters runtime frame-mapping errors, the decoder recovers seamlessly or falls back to multi-threaded software decoding (`libdav1d`, `h264`, `hevc`) without dropping playback state.
 
 #### Stall-Proof Queue Backpressure (Deadlock Prevention)
 The demuxer thread is the single reader for both the video and audio packet queues, so a producer that blocks indefinitely on either one would silently stop delivery to both — for example, the audio queue has no active consumer while the audio device is paused (during a seek catch-up, or simply while the user has playback paused). `ThreadSafeQueue` addresses this with two non-blocking-forever push variants used throughout the pipeline instead of a plain blocking `push()`:
@@ -292,7 +296,7 @@ audio_clock = base_pts_of_current_frame + (bytes_already_consumed_by_SDL / bytes
 
 ### Audio DSP & Loudness Pipeline
 
-Every decoded audio buffer passes through a fixed, in-place signal chain inside the SDL3 audio callback, entirely on interleaved float samples (not the final 16-bit output format) so each stage has full headroom and precision before the very last truncation step:
+Every decoded audio buffer passes through a fixed, in-place signal chain inside the SDL3 audio callback, entirely on interleaved float samples (before final conversion to the S16/S32/F32 device output format) so each stage has full headroom and precision before the very last truncation step:
 
 ```text
 Decode (FFmpeg)
@@ -600,7 +604,7 @@ Build a self-contained 64-bit Windows MSI installer (`dist/installer/NaikAVPlaye
 ```bat
 generate_msi.bat
 ```
-See [README_INSTALLER.md](README_INSTALLER.md) for interactive menu options, CI/CD CLI flags (`--build`, `--rebuild`, `--validate`, `--clean-installer`, `--clean-dependencies`), silent deployment, and troubleshooting.
+The WiX Toolset v5 installer enforces a single active installation (preventing duplicate Windows Installed Apps entries across same-version rebuilds and upgrades), presents an `ExistingInstallDlg` prompt (`Upgrade`, `Repair`, `Reinstall`, `Uninstall`, `Cancel`, with downgrade protection and missing/corrupted file detection), supports `-Offline` builds, verifies PE security mitigations (`/DYNAMICBASE`, `/HIGHENTROPYVA`, `/NXCOMPAT`, `/GUARD:CF`) and `CustomAction` allowlists, and preserves `%APPDATA%\NaikAVPlayer\` user data across upgrades, repairs, and uninstalls. See [README_INSTALLER.md](README_INSTALLER.md) for interactive menu options, CI/CD CLI flags (`--build`, `--rebuild`, `--validate`, `--clean-installer`, `--clean-dependencies`, `-Offline`), silent deployment, and troubleshooting.
 
 **Linux (`cmake --install`):**
 ```bash
@@ -631,7 +635,7 @@ sudo cmake --build build --target uninstall
   ./build/NaikAVPlayer "/home/user/Videos/video.mp4"
   ```
 
-**Launch with Telemetry profiling HUD enabled:**
+**Launch with Pipeline Diagnostics & Profiling HUD enabled:**
 ```bash
 ./build/NaikAVPlayer --metrics "/home/user/Videos/video.mp4"
 ```
@@ -667,7 +671,7 @@ effect when launched by double-click, and ignored on Linux.
 | **`L`** | Toggle Continuous Loop Mode |
 | **`P`** | Toggle Playlist Panel |
 | **`Delete`** (in Playlist panel) | Remove selected item from playlist |
-| **`D`** | Toggle Diagnostics HUD & Telemetry Metrics |
+| **`D`** | Toggle Diagnostics HUD & Pipeline Profiling Metrics |
 | **`A`** | Toggle Audio Processing Panel (EQ, Noise Gate, Compressor, Multiband, Limiter, Crossover, Loudness, Surround, Balance, Channel/Device/Format Selection) |
 | **`C`** | Toggle HDR -> SDR Tone Mapping Panel (on/off toggle, target & source peak luminance) |
 | **`Shift+C`** | Toggle Picture Adjustment Panel (brightness, contrast, saturation, colour temperature, tint) |
@@ -679,7 +683,7 @@ effect when launched by double-click, and ignored on Linux.
 
 ## Release Packaging & Compliance
 
-Release packages generated and published by the CI/CD pipeline (`NaikAVPlayer-windows-x64`) are validated for full open-source redistribution compliance.
+Release packages generated and published by the CI/CD pipeline (`NaikAVPlayer-windows-x64`) are validated for full open-source redistribution compliance, offline-only operation (`LocalPathGuard`, `protocol_whitelist=file`, zero telemetry), and binary hardening (`ASLR`, `HighEntropyVA`, `DEP`, `/GUARD:CF`, and Windows DLL search-order restrictions).
 
 The Windows release is built with the **native MSVC toolchain on a Windows runner**, not MinGW cross-compiled from Linux: MinGW PE binaries trip generic antivirus heuristics, while MSVC output trips far fewer and supports Control Flow Guard. It links the static CRT (`/MT`), so neither a VC++ redistributable nor MinGW's `libwinpthread` is bundled.
 
@@ -697,6 +701,14 @@ Every published release package archive includes:
   - `LICENSE.winpthread` (MinGW Winpthread License — retained for locally MinGW-built binaries; not applicable to the MSVC release build above)
 - **Documentation**: `README.md` and `help.md`
 - **Assets**: Fonts and icons (`app_icon.png`, `app_icon.bmp`, `app_icon.ico`) in `assets/`
+
+---
+
+## Performance Benchmarking & Analysis
+
+NaikAVPlayer includes a 100% offline, cross-platform automated benchmarking suite under [`benchmark/`](benchmark/README.md) (`benchmark_runner.py`, Windows [`run_benchmark.bat`](benchmark/run_benchmark.bat), and Linux/Raspberry Pi 5 [`run_benchmark.sh`](benchmark/run_benchmark.sh)) that compares **NaikAVPlayer** against **VLC Media Player, MPV, FFplay, Kodi, SMPlayer, and MPC-HC** and exports JSON, CSV, and interactive HTML dashboards with before-vs-after regression tracking.
+
+See the complete bottleneck breakdown, hardware acceleration matrix, root-cause classification (`P0`–`P3`), and measured Windows 11 comparison results in [`docs/performance/PERFORMANCE_ANALYSIS.md`](docs/performance/PERFORMANCE_ANALYSIS.md).
 
 ---
 

@@ -186,6 +186,15 @@ public:
     // expose. Probed once at open(); see probeHdrMetadata().
     float getProbedMasteringPeakNits() const { return m_probedMasteringNits; }
     float getProbedContentLightNits() const { return m_probedContentLightNits; }
+
+    // Scans a single HEVC packet (HVCC length-prefixed when hvccNalLenSize
+    // is in [1..4], or Annex-B start codes otherwise) for HDR10 PREFIX_SEI
+    // payloads (137 Mastering Display, 144 Content Light Level). Returns true if
+    // either luminance metric was found.
+    static bool extractHevcHdrSeiFromPacket(const uint8_t* data, size_t size,
+                                            int hvccNalLenSize,
+                                            float& outMasteringNits,
+                                            float& outContentLightNits);
     AVRational getAudioTimeBase() const {
         std::lock_guard<std::mutex> lock(m_audioStreamMutex);
         return m_audioTimeBase;

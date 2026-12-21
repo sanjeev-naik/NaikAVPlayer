@@ -257,7 +257,7 @@ The `RelWithDebInfo` and `MinSizeRel` build types are also supported.
 ### Install & Uninstall
 
 **Windows MSI Installer:**
-Generate a self-contained Windows x64 MSI installer (`dist/installer/NaikAVPlayer_<Version>_x64.msi`) via `generate_msi.bat` (or `.\generate_msi.ps1`). Installed builds store user settings (`player_settings.txt`), playlists (`playlist.m3u8`), ImGui state (`imgui.ini`), and screenshots (`screenshots/`) under `%APPDATA%\NaikAVPlayer\`. See [README_INSTALLER.md](README_INSTALLER.md) for full details.
+Generate a self-contained Windows x64 MSI installer (`dist/installer/NaikAVPlayer_<Version>_x64.msi`) via `generate_msi.bat` (or `.\generate_msi.ps1`, including `-Offline` mode). The WiX v5 installer maintains a constant `UpgradeCode`, avoids duplicate Windows Installed Apps entries across same-version rebuilds and upgrades, displays `ExistingInstallDlg` (`Upgrade`, `Repair`, `Reinstall`, `Uninstall`, `Cancel`, with downgrade blocking and corrupted-install detection), and stores user settings (`player_settings.txt`), playlists (`playlist.m3u8`), ImGui state (`imgui.ini`), and screenshots (`screenshots/`) under `%APPDATA%\NaikAVPlayer\`. See [README_INSTALLER.md](README_INSTALLER.md) for full details.
 
 **Linux (`/usr/local/`):**
 ```bash
@@ -293,7 +293,7 @@ sudo cmake --build build --target uninstall
 ./build/NaikAVPlayer "/path/to/video.mp4"
 ```
 
-**Running with Telemetry Profiling Overlay:**
+**Running with Pipeline Diagnostics & Profiling Overlay:**
 ```bash
 ./build/NaikAVPlayer --metrics "/path/to/video.mp4"
 ```
@@ -455,7 +455,7 @@ The user interface uses Dear ImGui with frosted translucency overlay, high-DPI f
 | **`L`** | Toggle Continuous Loop Mode |
 | **`P`** | Toggle Playlist Panel |
 | **`Delete`** (in Playlist panel) | Remove selected item from playlist |
-| **`D`** | Toggle Diagnostics HUD overlay & Telemetry metrics |
+| **`D`** | Toggle Diagnostics HUD overlay & pipeline profiling metrics |
 | **`A`** | Toggle Audio Processing panel (EQ, noise gate, compressor, multiband compressor, limiter, crossover, loudness, 3D surround, widener, balance, channel/device/format selection) |
 | **`C`** | Toggle HDR -> SDR Tone Mapping panel (on/off toggle, display peak luminance) |
 | **`Shift+C`** | Toggle Picture Adjustment panel (brightness, contrast, saturation, colour temperature, tint) |
@@ -469,16 +469,18 @@ Sources are grouped by subsystem under `src/`. Headers are included by that subs
 
 ```text
 src/
-├── app/       main.cpp, resource.rc, app.manifest — entry point, SDL window/event loop, render loop, CLI flags, Win32 icon/version/DPI manifest
+├── app/       main.cpp, resource.rc, app.manifest — entry point, SDL window/event loop, render loop, CLI flags, Win32 DLL hardening & icon/version/DPI manifest
 ├── audio/     AudioDecoder.{hpp,cpp}, AudioTrack.hpp — decode, resample, SDL callback, track models, output selectors
 │   └── dsp/   header-only DSP module (see Section 5b)
-├── core/      ThreadSafeQueue.hpp, MetricRing.hpp, PipelineMetrics.hpp, FFmpegCompat.hpp
-├── media/     Demuxer.{hpp,cpp} — packet reading, multi-stream track enumeration and routing
+├── core/      ThreadSafeQueue.hpp, MetricRing.hpp, PipelineMetrics.hpp, FFmpegCompat.hpp, LocalPathGuard.hpp
+├── media/     Demuxer.{hpp,cpp} — local-only packet reading, multi-stream track enumeration and routing
 ├── player/    PlayerController.{hpp,cpp} — state machine, track switching, seeking, settings persistence
 ├── playlist/  header-only queue/repeat/shuffle/M3U8 module (see Section 5f)
 ├── subtitle/  SubtitleDecoder.{hpp,cpp}, SubtitleTrack.hpp — decoding, parsing, sync, sanitization
 ├── ui/        PlayerUI.{hpp,cpp} — ImGui controls dock, diagnostics HUD, audio panel, subtitle overlay
 └── video/     VideoDecoder.{hpp,cpp}, ToneMapper.hpp, ColorAdjust.hpp, FrameExporter.hpp — HW/SW decode, frame conversion, HDR→SDR tone mapping, picture adjustment, PNG screenshot export
+
+installer/     Package.wxs, CustomUI.wxs, NaikMsiHelper.{cpp,def}, assets/ — WiX Toolset v5 Windows x64 MSI installer & native upgrade/uninstall helper
 ```
 
 
@@ -534,7 +536,7 @@ decode -> resample (swresample, libsoxr engine, selectable quality) -> DSP chain
 - **Automatic genre-based presets** (`AudioDspSettings.hpp`'s `presetForGenreTag()`): opt-in (`autoGenrePresetEnabled`) -- on file open, `PlayerController::applyGenrePresetIfEnabled()` reads the container's genre tag and, via simple case-insensitive keyword matching (not a real genre taxonomy), applies a matching canned preset, preserving the toggle itself so it doesn't turn itself off after one use.
 - **3D Surround, Stereo Widener & Balance** (`Surround3D.hpp` / `StereoWidener.hpp` / `BalanceControl.hpp`): run after loudness normalization, on the final output-channel-count buffer. `Surround3D` synthesizes spatial ambience on any stereo output (including plain stereo sources); `StereoWidener` does mid-side width adjustment; `BalanceControl` attenuates whichever channel the balance is pulled away from (the classic mixer "balance" behavior, not a mono-source "pan"). All three are 2-channel-only no-ops on other channel counts, all disabled/centered by default.
 - **Virtual Surround downmix** (`SpatialDownmixer.hpp`): when `AudioChannelOption::VIRTUAL_SURROUND` is selected and the source is a directly-supported discrete surround layout (2.1/5.1/5.1(back)/7.1), folds it down to stereo with positional delay/filter cues instead of a flat downmix matrix, so the device still only ever receives 2 channels but retains a spatial impression of the original layout.
-- **Spectrum analyzer** (`SpectrumAnalyzer.hpp`): opt-in (`spectrumAnalyzerEnabled`), reads the final post-DSP-chain signal (downmixed to mono), accumulating it into a ring buffer and running a hand-rolled iterative radix-2 Cooley-Tukey FFT (1024-point, Hann-windowed) every full non-overlapping block (~21ms at 48kHz). The resulting dB-scaled magnitude-per-bin spectrum is exponentially smoothed frame-to-frame and exposed via `getMagnitudesDb()`, a self-synchronized snapshot getter with its own internal mutex -- the UI thread reads it without needing `AudioDecoder`'s `m_dspMutex` at all. A pure display tap: it never modifies the signal, and (like every other stage here) is a true no-op while disabled.
+- **Spectrum analyzer** (`SpectrumAnalyzer.hpp`): reads the final post-DSP-chain signal (downmixed to mono), accumulating it into a ring buffer and running a hand-rolled iterative radix-2 Cooley-Tukey FFT (1024-point, Hann-windowed) every full non-overlapping block (~21ms at 48kHz). The resulting dB-scaled magnitude-per-bin spectrum is exponentially smoothed frame-to-frame and exposed via `getMagnitudesDb()`, a self-synchronized snapshot getter with its own internal mutex -- the UI thread reads it without needing `AudioDecoder`'s `m_dspMutex` at all. Automatically engaged during audio-only playback (`AudioDecoder::setVisualizerActive(!m_hasVideo)`) without mutating `spectrumAnalyzerEnabled`, and opt-in via `spectrumAnalyzerEnabled` in the Audio panel for video files. A pure display tap: it never modifies the signal, and is a true no-op while both `spectrumAnalyzerEnabled` and `m_visualizerActive` are false.
 - **Not implemented (deliberately scoped out)**: real HRTF/binaural rendering (the above are hand-rolled ambience/positional-cue synthesis, not a convolution against a measured head-related impulse response dataset -- no such dataset is vendored, and fabricating one would be dishonest) and true gapless playback/crossfade -- a real playlist/track-queue engine now exists (see [Section 5f](#5f-playlist-architecture)), but sample-accurate gapless transitions and crossfade need cross-instance `AudioDecoder` handoff and a dedicated crossfade DSP stage on top of it, a larger architectural addition than anything else in this section. Today's auto-advance opens and starts the next file the same way manually opening a new file does (brief re-init gap, no crossfade).
 - **Resampler**: `swr_alloc_set_opts2`'s `"resampler"` AVOption is set to `"soxr"` (SoX Resampler) instead of swresample's own default engine, for better stopband rejection. This project's vendored FFmpeg build has libsoxr compiled in (confirmed via `--enable-libsoxr` in its `ffmpeg -version` configuration string); if a build ever lacks it, `av_opt_set()` fails gracefully and swresample's own (still correct, just lower-quality) resampler is used instead. `ResamplerQuality` (Low/Medium/High/Very High, panel dropdown, applied on next file open) maps to soxr's `"precision"` AVOption (16/20/28/33 bits); Medium (20 bits) matches this project's original, pre-selector default.
 - **Resampler latency & zero-output blocks**: `swr_convert()` legally returns **0** while the resampler is still filling its internal buffer, and soxr's latency grows with the precision tier — so the higher the `ResamplerQuality`, the more often a decoded frame yields no output samples yet. This is a normal buffering state, *not* an error and *not* end of stream. `decodeAndResample()` treats it as "feed the resampler another frame" and loops. It must never fall through to setting `m_audioBufferSize = 0`, because `sdlAudioStreamCallback()` cannot distinguish that from a genuinely starved queue and would memset a full block of digital silence into an otherwise healthy stream — a hard discontinuity, audible as a click. See [Section 9](#9-troubleshooting) for the symptom this caused when it was mishandled.
@@ -552,8 +554,8 @@ NaikAVPlayer provides a dedicated audio-only playback mode that activates automa
 
 - **Embedded Album Cover Art Handling (`AV_DISPOSITION_ATTACHED_PIC`)**: ID3 APIC / attached pictures are exposed by FFmpeg as video streams with the `AV_DISPOSITION_ATTACHED_PIC` or `AV_DISPOSITION_TIMED_THUMBNAILS` disposition. `Demuxer::open()` explicitly filters out attached picture streams when selecting `m_videoStreamIdx`, ensuring tracks with embedded artwork are accurately classified as audio-only media (`hasAudio() == true`, `hasVideo() == false`) without stalling the video decoder pipeline.
 - **Timebase-Accurate Audio Clock**: `AudioDecoder::decodeAndResample()` converts decoded frame presentation timestamps directly from the stream timebase (`m_timeBase`, e.g., `1/14112000` for MP3) into seconds via `static_cast<double>(pts - startTime) * av_q2d(m_timeBase)`. This guarantees sample-accurate master clock progression at true 1.0x playback speed across all audio formats and sample rates.
-- **Demuxer Backpressure for Audio Streams**: For audio-only media (`m_videoStreamIdx < 0`), the demuxer uses blocking queue push `m_audioQueue.push(packet)` during paused or initial open states rather than dropping packets, preserving the full track buffer.
-- **Hardware-Accelerated Real-Time Visualizer**: When an audio-only file is loaded, `PlayerUI::drawAudioVisualizer()` automatically renders an interactive audio visualizer across the viewport using Dear ImGui `ImDrawList` primitives (<0.1% CPU overhead):
+- **Demuxer Backpressure for Audio Streams**: For audio-only media (`m_videoStreamIdx < 0`) outside seek catch-up, the demuxer uses blocking queue push `m_audioQueue.push(packet)` rather than dropping packets, preserving the full track buffer; during seek catch-up (`SeekCatchupMode != NONE`) it uses `push_drop_oldest()`, and external demuxers muted via `m_audioMuted` drop packets without clogging the shared queue.
+- **Hardware-Accelerated Real-Time Visualizer**: When an audio-only file is loaded, `PlayerController` enables `AudioDecoder::setVisualizerActive(true)` and `PlayerUI::drawAudioVisualizer()` automatically renders an interactive audio visualizer across the viewport using Dear ImGui `ImDrawList` primitives (<0.1% CPU overhead):
   - **Neon Equalizer Bars (Default)**: 64 logarithmic frequency bands covering ~20 Hz to 20 kHz, smoothed with fast attack and exponential decay, gravity-falling peak cap indicators, floor reflections, and bass-reactive central ambient glow.
   - **Smooth Waveform**: Continuous oscillating audio oscilloscope ribbon with multi-layer glow and gradient fill.
   - **Radial Audio Disc**: 360-degree circular visualizer with rotating vinyl disc aesthetics, pulsating center bass ring, and radiating frequency spikes.
@@ -590,10 +592,10 @@ NaikAVPlayer provides full multi-track audio stream discovery, selection, and ex
   3. The `AudioDecoder` re-initializes its `AVCodecContext` with the new stream's codec parameters without stopping video playback or dropping video frames.
   4. The audio master clock resumes sample-accurate pacing from the current video presentation timestamp.
 - **External Audio File Demuxing & Synchronization**:
-  - Standalone audio files (`.m4a`, `.aac`, `.ac3`, `.mp3`, `.wav`, `.flac`, `.ogg`, `.opus`, `.wma`, `.mka`) can be loaded concurrently with video.
-  - A dedicated background `m_externalAudioDemuxer` thread is spawned to demux packets from the external audio container into `m_audioQueue`.
-  - On seek operations, `PlayerController::seek()` seeks both the primary video demuxer and the external audio demuxer in parallel, synchronizing PTS timebases accurately.
-  - Users can switch back and forth between external audio and embedded tracks at any time without losing the loaded external file reference.
+  - Standalone audio files (`.m4a`, `.aac`, `.ac3`, `.mp3`, `.wav`, `.flac`, `.ogg`, `.opus`, `.wma`, `.mka`) — including audio tracks inside video-bearing containers via `Demuxer::setAudioOnly()` — can be loaded concurrently with video.
+  - A dedicated background `m_externalAudioDemuxer` thread is spawned (after attaching `pausedFlag` and `seekGeneration`) to demux packets from the external audio container into `m_audioQueue`.
+  - On seek operations, `PlayerController::seek()` seeks both the primary video demuxer and the external audio demuxer in parallel, synchronizing catch-up, `isEOF()`, `getCurrentTime()`, and `getAudioCodecName()`.
+  - Users can switch back and forth between external audio and embedded tracks at any time without losing the loaded external file reference (muting the inactive external demuxer via `m_audioMuted` when `Off` or an embedded track is active, and cleanly rebinding `AudioDecoder` when replacing an active external track).
 - **Stream Muting & Silence Injections**: When audio is disabled (`trackId == -1`), `AudioDecoder` generates silent PCM frames at the configured device format, keeping the master clock progression stable.
 
 ---
@@ -607,7 +609,7 @@ NaikAVPlayer builds and plays a queue of local media files, with repeat/shuffle 
 - **`removeAt()` on the current item**: whatever slides into that slot after the erase (the item that was previously next, or the new last item if the removed row was last) becomes current — i.e. "advance to next remaining item" falls out of the erase itself rather than a separate step.
 - **`next()` / `previous()`**: respect `RepeatMode` (`Off` stops at the list end; `All` wraps in both directions; `One` replays the current item without advancing) and, when shuffle is on, walk a Fisher-Yates-shuffled permutation of indices (regenerated on shuffle-toggle or any structural change) instead of display order. Both skip over `isValid == false` entries automatically, bounded to one full pass so an all-invalid list returns `std::nullopt` instead of looping forever.
 - **`addFolder()`**: a non-recursive `std::filesystem::directory_iterator` scan (top-level files only, not subfolders), filtered through `MediaFileFilter::isSupportedMediaFile()` and appended in alphabetical order.
-- **M3U/M3U8 I/O** (`PlaylistIO.hpp`): parses `#EXTM3U`/`#EXTINF:duration,title` directives; resolves relative entries against the playlist file's own directory; skips any `scheme://`-prefixed entry on import (no network-stream support in this player); keeps a resolved-but-missing local path in the list with `isValid = false` rather than silently dropping it, so a broken entry stays visible instead of vanishing.
+- **M3U/M3U8 I/O** (`PlaylistIO.hpp`): parses `#EXTM3U`/`#EXTINF:duration,title` directives; resolves relative entries against the playlist file's own directory; delegates to `naikav::core::isNetworkOrRemotePath()` (`LocalPathGuard.hpp`) to skip URI schemes (`scheme://`), `pipe:` pseudo-URIs, Windows UNC shares (`\\server\share`, `//server/share`, `\\?\UNC\...`), and `\\.\` device paths on import (strictly offline-only); keeps a resolved-but-missing local path in the list with `isValid = false` rather than silently dropping it, so a broken entry stays visible instead of vanishing.
 - **`PlayerController` integration**:
   - Owns a `naikav::playlist::Playlist m_playlist` member.
   - `openFile(path, resetPlaylist = true)` — the added `resetPlaylist` parameter defaults to `true` so the CLI-argument open, a single drag-and-drop, and the "Open File" dialog all continue to work unchanged *and* now also collapse the playlist to that one file, keeping "what's playing" and "what's queued" from disagreeing. `playlistPlayIndex()` / `playlistNext()` / `playlistPrevious()` call `openFile(path, false)` internally so playlist-driven navigation doesn't clobber the list it's iterating; all three go through the existing `stop()` + `openFile()` + `play()` sequence, never touching `m_videoQueue`/`m_audioQueue`/etc. directly.
@@ -637,7 +639,12 @@ NaikAVPlayer implements a high-performance, non-blocking frame export engine and
 
 ## 6. Security, Maintenance & Dependency Management
 
-
+- **Strict Offline-Only Hardening**:
+  - `src/core/LocalPathGuard.hpp` (`isLocalMediaPathAllowed()` / `isNetworkOrRemotePath()`) enforces local-only media paths across `Demuxer`, `LoudnessPrescan`, `SubtitleDecoder`, `PlaylistIO`, and CLI startup, rejecting URI schemes (`scheme://`), `pipe:` pseudo-URIs, Windows UNC shares, and Win32 device namespace paths while permitting extended local drive paths (`\\?\X:\`).
+  - Every `avformat_open_input()` call narrows FFmpeg `protocol_whitelist` strictly to `"file"`.
+  - Windows startup (`src/app/main.cpp`) calls `hardenWindowsDllSearchOrder()` (`SetDllDirectoryW(L"")` + `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32)`) before SDL/NFD initialization, and clears `ImGui::GetPlatformIO().Platform_OpenInShellFn = nullptr`.
+  - Unused SDL3 subsystems (`SDL_CAMERA`, `SDL_TRAY`, `SDL_DIALOG`) are disabled in `CMakeLists.txt`.
+  - Windows MSI builds verify PE mitigations (`HighEntropyVA`, `DynamicBase`, `NX`, `/GUARD:CF`) on `NaikAVPlayer.exe`, `SDL3.dll`, and `NaikMsiHelper.dll`, enforce a `CustomAction` allowlist, and support `-Offline` builds (`-DFETCHCONTENT_FULLY_DISCONNECTED=ON`).
 - **Upstream Dependencies**: Build dependencies are pinned in `CMakeLists.txt` by commit SHA, with the semantic version in a trailing comment — `SDL3` `release-3.4.0`, `imgui` `v1.91.9`, `nativefiledialog-extended` `v1.2.1` (all via `FetchContent`), and FFmpeg `n8.1.2` (prebuilt archive, verified by SHA-256).
 - **Updating Dependencies**: Update the `GIT_TAG` commit SHAs or the FFmpeg archive filename/SHA-256 hashes inside `CMakeLists.txt`, keeping the trailing version comments in sync.
 - **Packaging Compliance**: Release packages compiled by CI include a complete `licenses/` directory containing third-party licenses (`LICENSE.lgpl-3`, `LICENSE.sdl3`, `LICENSE.imgui`, `LICENSE.nfd`, `LICENSE.winpthread`, `FFMPEG_CREDITS.txt`), the project `LICENSE`, both `README.md` and `help.md`, the `assets/` directory, and the executable plus its runtime libraries. `FFMPEG_CREDITS.txt` also credits the bundled libsoxr resampler and the `avfilter`/`ebur128` component used for loudness metering (see [Section 5b](#5b-audio-dsp--loudness-pipeline)) -- this build uses FFmpeg's `--enable-version3` flag, so LGPL v3 applies to the FFmpeg binaries themselves (libsoxr keeps its own LGPL v2.1+ terms).
@@ -650,6 +657,7 @@ NaikAVPlayer implements a high-performance, non-blocking frame export engine and
 GitHub Actions ([ci.yml](.github/workflows/ci.yml)) runs two jobs:
 
 **`test-and-analysis`** (Native Linux Testing & Analysis, `ubuntu-latest`):
+- **APT Source Resilience**: Strips pre-configured `packages.microsoft.com` APT source files on `ubuntu-latest` (Ubuntu 26.04 `resolute`, unused by this build and returning HTTP 403) and uses `Acquire::Retries=3` before `apt-get update`.
 - **Repository Integrity**: Fails the build if `README.md`, `help.md`, `LICENSE`, or a non-empty `licenses/` directory is missing.
 - **Warning Enforcement**: Builds are compiled with `-Werror` (`-DTREAT_WARNINGS_AS_ERRORS=ON`).
 - **Tests & Coverage**: Runs the `ctest` suite in Release, captures and filters coverage with `lcov` (`--ignore-errors negative,unused,gcov,inconsistent,inconsistent` for GCC 15 / `lcov` 2.x compatibility), and uploads it to Codecov.
@@ -659,7 +667,7 @@ GitHub Actions ([ci.yml](.github/workflows/ci.yml)) runs two jobs:
 - **Reports**: Test execution, cppcheck, ASan and UBSan results are converted to XLS and uploaded as workflow artifacts.
 
 **`build-packages`** (matrix):
-- **Linux x86_64** on `ubuntu-latest`, and **Windows x86_64** on `windows-latest` using the **native MSVC toolchain** — not MinGW cross-compiled from Linux, since MinGW PE binaries trip generic antivirus heuristics while MSVC output trips far fewer and supports Control Flow Guard. The MSVC build uses the static CRT (`/MT`), so no VC++ redistributable and no MinGW `libwinpthread` are shipped.
+- **Linux x86_64** on `ubuntu-latest` (with the same `packages.microsoft.com` APT source cleanup), and **Windows x86_64** on `windows-latest` using the **native MSVC toolchain** — not MinGW cross-compiled from Linux, since MinGW PE binaries trip generic antivirus heuristics while MSVC output trips far fewer and supports Control Flow Guard. The MSVC build uses the static CRT (`/MT`), so no VC++ redistributable and no MinGW `libwinpthread` are shipped.
 - **Package Verification**: The `Verify Package Compliance` step asserts presence of the executable, `LICENSE`, `README.md`, `help.md`, and non-empty `licenses/` **and** `LICENSES/` directories.
 - **Release Artifact Publishing**: Uploads the Windows package (`NaikAVPlayer-windows-x64`) only for branches starting with `release`. Linux release artifact uploads are currently suspended until a portable build strategy is implemented.
 

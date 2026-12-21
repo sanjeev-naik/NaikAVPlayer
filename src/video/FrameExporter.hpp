@@ -3,17 +3,16 @@
 #include <string>
 #include <vector>
 #include <chrono>
+#include <cstdio>
 #include <ctime>
-#include <iomanip>
-#include <sstream>
 #include <fstream>
 #include <filesystem>
-#include <iostream>
 #include <algorithm>
 
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavutil/imgutils.h>
+#include <libavutil/hwcontext.h>
 #include <libswscale/swscale.h>
 #include <libavutil/opt.h>
 }
@@ -86,18 +85,35 @@ public:
         std::string filename = "NaikAVPlayer_" + baseName + "_" + dateBuf + "_" + timeBuf + ".png";
         std::filesystem::path outPath = std::filesystem::path(outputDir) / filename;
 
-        const int width = srcFrame->width;
-        const int height = srcFrame->height;
+        const AVFrame* exportFrame = srcFrame;
+        AVFrame* cpuTransfer = nullptr;
+        if (srcFrame->hw_frames_ctx) {
+            cpuTransfer = av_frame_alloc();
+            if (!cpuTransfer || av_hwframe_transfer_data(cpuTransfer, srcFrame, 0) < 0) {
+                if (cpuTransfer) {
+                    av_frame_free(&cpuTransfer);
+                }
+                res.errorMessage = "Failed to transfer hardware frame to CPU for export";
+                return res;
+            }
+            av_frame_copy_props(cpuTransfer, srcFrame);
+            exportFrame = cpuTransfer;
+        }
+
+        const int width = exportFrame->width;
+        const int height = exportFrame->height;
 
         // Find PNG encoder in FFmpeg
         const AVCodec* pngCodec = avcodec_find_encoder(AV_CODEC_ID_PNG);
         if (!pngCodec) {
+            if (cpuTransfer) av_frame_free(&cpuTransfer);
             res.errorMessage = "PNG encoder not found in FFmpeg build";
             return res;
         }
 
         AVCodecContext* codecCtx = avcodec_alloc_context3(pngCodec);
         if (!codecCtx) {
+            if (cpuTransfer) av_frame_free(&cpuTransfer);
             res.errorMessage = "Failed to allocate PNG encoder context";
             return res;
         }
@@ -109,6 +125,7 @@ public:
 
         if (avcodec_open2(codecCtx, pngCodec, nullptr) < 0) {
             avcodec_free_context(&codecCtx);
+            if (cpuTransfer) av_frame_free(&cpuTransfer);
             res.errorMessage = "Failed to initialize PNG encoder";
             return res;
         }
@@ -117,6 +134,7 @@ public:
         AVFrame* rgbFrame = av_frame_alloc();
         if (!rgbFrame) {
             avcodec_free_context(&codecCtx);
+            if (cpuTransfer) av_frame_free(&cpuTransfer);
             res.errorMessage = "Failed to allocate RGB frame";
             return res;
         }
@@ -127,12 +145,13 @@ public:
         if (av_frame_get_buffer(rgbFrame, 0) < 0) {
             av_frame_free(&rgbFrame);
             avcodec_free_context(&codecCtx);
+            if (cpuTransfer) av_frame_free(&cpuTransfer);
             res.errorMessage = "Failed to allocate RGB frame buffer";
             return res;
         }
 
         // Convert source planar/packed frame into RGB24
-        const AVPixelFormat srcFmt = static_cast<AVPixelFormat>(srcFrame->format);
+        const AVPixelFormat srcFmt = static_cast<AVPixelFormat>(exportFrame->format);
         SwsContext* swsCtx = sws_getContext(
             width, height, srcFmt,
             width, height, AV_PIX_FMT_RGB24,
@@ -142,6 +161,7 @@ public:
         if (!swsCtx) {
             av_frame_free(&rgbFrame);
             avcodec_free_context(&codecCtx);
+            if (cpuTransfer) av_frame_free(&cpuTransfer);
             res.errorMessage = "Failed to create color conversion context";
             return res;
         }
@@ -151,7 +171,7 @@ public:
         const AVPixFmtDescriptor* srcDesc = av_pix_fmt_desc_get(srcFmt);
         if (srcDesc && !(srcDesc->flags & AV_PIX_FMT_FLAG_RGB)) {
             int cs = SWS_CS_SMPTE170M;
-            switch (srcFrame->colorspace) {
+            switch (exportFrame->colorspace) {
             case AVCOL_SPC_BT709:
                 cs = SWS_CS_ITU709;
                 break;
@@ -172,12 +192,16 @@ public:
             }
             const int* invTable = sws_getCoefficients(cs);
             const int* table = sws_getCoefficients(SWS_CS_ITU709);
-            const int srcRange = (srcFrame->color_range == AVCOL_RANGE_JPEG) ? 1 : 0;
+            const int srcRange = (exportFrame->color_range == AVCOL_RANGE_JPEG) ? 1 : 0;
             sws_setColorspaceDetails(swsCtx, invTable, srcRange, table, 1, 0, 1 << 16, 1 << 16);
         }
 
-        sws_scale(swsCtx, srcFrame->data, srcFrame->linesize, 0, height, rgbFrame->data, rgbFrame->linesize);
+        sws_scale(swsCtx, exportFrame->data, exportFrame->linesize, 0, height, rgbFrame->data, rgbFrame->linesize);
         sws_freeContext(swsCtx);
+        if (cpuTransfer) {
+            av_frame_free(&cpuTransfer);
+            cpuTransfer = nullptr;
+        }
 
         // Encode RGB frame to PNG packet
         int sendRet = avcodec_send_frame(codecCtx, rgbFrame);

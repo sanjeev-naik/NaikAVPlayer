@@ -6,7 +6,6 @@
 #include <numeric>
 #include <imgui.h>
 #include <SDL3/SDL_filesystem.h>
-#include <iostream>
 
 PlayerUI::PlayerUI(PlayerController &controller)
     : m_controller(controller), m_uiVolume(5.0f), m_isMuted(false),

@@ -225,10 +225,17 @@ public:
 
     // Clear contents and apply a cleanup function to each element (e.g. freeing memory)
     void clear(std::function<void(T&)> cleanupFunc = nullptr) {
+        clearCount(std::move(cleanupFunc));
+    }
+
+    // Clear contents, apply cleanupFunc, and return the number of removed items.
+    size_t clearCount(std::function<void(T&)> cleanupFunc = nullptr) {
         std::lock_guard<std::mutex> lock(m_mutex);
+        size_t removed = 0;
         while (!m_queue.empty()) {
             T value = std::move(m_queue.front());
             m_queue.pop();
+            ++removed;
             if (cleanupFunc) {
                 cleanupFunc(value);
             }
@@ -237,5 +244,6 @@ public:
             m_depthTracker->store(0, std::memory_order_relaxed);
         }
         m_cond_push.notify_all();
+        return removed;
     }
 };

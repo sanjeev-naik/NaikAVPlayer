@@ -5,7 +5,6 @@ extern "C" {
 }
 
 #include <cstdlib>
-#include <cstring>
 
 namespace naikav::dsp {
 

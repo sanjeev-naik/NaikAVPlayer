@@ -36,13 +36,149 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
+#include <mutex>
 #include <thread>
 #include <vector>
 
 namespace naikav {
 namespace video {
+
+// Lightweight persistent worker pool shared by per-frame image filters
+// (ToneMapper and ColorAdjuster). Eliminates hundreds of OS thread
+// create/destroy syscalls per second during 60 fps 4K playback.
+class FrameWorkerPool {
+public:
+    static FrameWorkerPool& instance() {
+        static FrameWorkerPool pool;
+        return pool;
+    }
+
+    template <typename Fn>
+    void parallelForRows(int height, int workers, const Fn& fn) {
+        if (workers <= 1 || height <= 1) {
+            fn(0, height);
+            return;
+        }
+        std::lock_guard<std::mutex> dispatchLock(m_dispatchMutex);
+        ensureWorkersLocked(workers - 1);
+
+        const int activeWorkers = std::min(workers, static_cast<int>(m_threads.size()) + 1);
+        if (activeWorkers <= 1) {
+            fn(0, height);
+            return;
+        }
+
+        const int rowsPer = (height + activeWorkers - 1) / activeWorkers;
+        int launched = 0;
+        {
+            std::lock_guard<std::mutex> lk(m_mutex);
+            m_taskFn = [](void* ctx, int y0, int y1) {
+                (*static_cast<const Fn*>(ctx))(y0, y1);
+            };
+            m_taskCtx = const_cast<void*>(static_cast<const void*>(&fn));
+            for (int w = 1; w < activeWorkers; ++w) {
+                const int y0 = w * rowsPer;
+                if (y0 >= height) break;
+                const int y1 = std::min(height, y0 + rowsPer);
+                m_slices[static_cast<size_t>(w - 1)] = {y0, y1, true};
+                ++launched;
+            }
+            m_pending.store(launched, std::memory_order_release);
+            ++m_generation;
+        }
+        m_cv.notify_all();
+
+        // Calling thread processes slice 0 directly instead of idling.
+        fn(0, std::min(height, rowsPer));
+
+        if (launched > 0) {
+            std::unique_lock<std::mutex> lk(m_doneMutex);
+            m_doneCv.wait(lk, [this]() {
+                return m_pending.load(std::memory_order_acquire) == 0;
+            });
+        }
+    }
+
+private:
+    struct Slice {
+        int y0 = 0;
+        int y1 = 0;
+        bool valid = false;
+    };
+
+    static constexpr int kMaxPoolWorkers = 7; // up to 8 total threads incl. caller
+
+    std::mutex m_dispatchMutex;
+    std::mutex m_mutex;
+    std::condition_variable m_cv;
+    std::mutex m_doneMutex;
+    std::condition_variable m_doneCv;
+    std::vector<std::thread> m_threads;
+    std::array<Slice, kMaxPoolWorkers> m_slices{};
+    void (*m_taskFn)(void*, int, int) = nullptr;
+    void* m_taskCtx = nullptr;
+    uint64_t m_generation = 0;
+    std::atomic<int> m_pending{0};
+    bool m_stop = false;
+
+    FrameWorkerPool() = default;
+
+    ~FrameWorkerPool() {
+        {
+            std::lock_guard<std::mutex> lk(m_mutex);
+            m_stop = true;
+            ++m_generation;
+        }
+        m_cv.notify_all();
+        for (auto& t : m_threads) {
+            if (t.joinable()) {
+                t.join();
+            }
+        }
+    }
+
+    void ensureWorkersLocked(int needed) {
+        const int target = std::min(needed, kMaxPoolWorkers);
+        while (static_cast<int>(m_threads.size()) < target) {
+            const int idx = static_cast<int>(m_threads.size());
+            m_threads.emplace_back([this, idx]() { workerLoop(idx); });
+        }
+    }
+
+    void workerLoop(int idx) {
+        uint64_t seenGen = 0;
+        while (true) {
+            Slice slice{};
+            void (*fn)(void*, int, int) = nullptr;
+            void* ctx = nullptr;
+            {
+                std::unique_lock<std::mutex> lk(m_mutex);
+                m_cv.wait(lk, [this, seenGen]() {
+                    return m_stop || m_generation != seenGen;
+                });
+                if (m_stop) {
+                    return;
+                }
+                seenGen = m_generation;
+                slice = m_slices[static_cast<size_t>(idx)];
+                m_slices[static_cast<size_t>(idx)].valid = false;
+                fn = m_taskFn;
+                ctx = m_taskCtx;
+            }
+            if (slice.valid && fn) {
+                fn(ctx, slice.y0, slice.y1);
+                if (m_pending.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                    std::lock_guard<std::mutex> dlk(m_doneMutex);
+                    m_doneCv.notify_one();
+                }
+            }
+        }
+    }
+};
 
 // ---------------------------------------------------------------------
 // Settings
@@ -407,26 +543,27 @@ public:
         if (maxWorkers > 0) {
             workers = std::max(1, std::min(workers, maxWorkers));
         }
-        if (workers <= 1) {
-            processRows(data, stride, width, 0, height);
+        FrameWorkerPool::instance().parallelForRows(
+            height, workers, [this, data, stride, width](int y0, int y1) {
+                processRows(data, stride, width, y0, y1, 3);
+            });
+    }
+
+    // Packed RGBA32, `stride` bytes per row, adjusted in place (alpha preserved).
+    void processRgba32(uint8_t* data, int stride, int width, int height,
+                       int maxWorkers = 0) const {
+        if (!m_transform.active || !data || width <= 0 || height <= 0) {
             return;
         }
 
-        std::vector<std::thread> pool;
-        pool.reserve(static_cast<size_t>(workers) - 1);
-        const int rowsPer = (height + workers - 1) / workers;
-        for (int w = 1; w < workers; ++w) {
-            const int y0 = w * rowsPer;
-            if (y0 >= height) break;
-            const int y1 = std::min(height, y0 + rowsPer);
-            pool.emplace_back([this, data, stride, width, y0, y1]() {
-                processRows(data, stride, width, y0, y1);
+        int workers = chooseWorkerCount(width, height, m_transform.mixesChannels);
+        if (maxWorkers > 0) {
+            workers = std::max(1, std::min(workers, maxWorkers));
+        }
+        FrameWorkerPool::instance().parallelForRows(
+            height, workers, [this, data, stride, width](int y0, int y1) {
+                processRows(data, stride, width, y0, y1, 4);
             });
-        }
-        processRows(data, stride, width, 0, std::min(height, rowsPer));
-        for (auto& th : pool) {
-            th.join();
-        }
     }
 
 private:
@@ -502,12 +639,12 @@ private:
     // measured at roughly twice the cost of the arithmetic it was
     // guarding.
     void processRows(uint8_t* data, int stride, int width, int y0,
-                     int y1) const {
+                     int y1, int bpp) const {
         if (!m_transform.mixesChannels) {
             for (int y = y0; y < y1; ++y) {
                 uint8_t* row = data + static_cast<size_t>(y) * stride;
                 for (int x = 0; x < width; ++x) {
-                    uint8_t* p = row + static_cast<size_t>(x) * 3;
+                    uint8_t* p = row + static_cast<size_t>(x) * bpp;
                     p[0] = m_lut8[0][p[0]];
                     p[1] = m_lut8[1][p[1]];
                     p[2] = m_lut8[2][p[2]];
@@ -520,7 +657,7 @@ private:
         for (int y = y0; y < y1; ++y) {
             uint8_t* row = data + static_cast<size_t>(y) * stride;
             for (int x = 0; x < width; ++x) {
-                uint8_t* p = row + static_cast<size_t>(x) * 3;
+                uint8_t* p = row + static_cast<size_t>(x) * bpp;
                 const float r = m_lutF[0][p[0]];
                 const float g = m_lutF[1][p[1]];
                 const float b = m_lutF[2][p[2]];

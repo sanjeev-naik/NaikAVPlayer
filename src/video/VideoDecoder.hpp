@@ -10,6 +10,7 @@
 #include "video/ToneMapper.hpp"
 #include "video/ColorAdjust.hpp"
 #include <chrono>
+#include <memory>
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -19,6 +20,7 @@ extern "C" {
 #include <libavutil/hdr_dynamic_metadata.h>
 #include <libavutil/dovi_meta.h>
 #include <libavutil/pixdesc.h>
+#include <libavutil/hwcontext.h>
 }
 
 
@@ -345,6 +347,14 @@ struct ColorPipelineInfo {
     bool colorAdjusted = false;
 };
 
+struct ResolvedFrameToneMap {
+    naikav::video::HdrTransfer transfer = naikav::video::HdrTransfer::None;
+    float srcPeakNits = naikav::video::kDefaultSourcePeakNits;
+    float dstPeakNits = 100.0f;
+    float dynamicPeakNits = 0.0f;
+    naikav::video::ColorAdjustSettings colorAdjust{};
+};
+
 class VideoDecoder {
 private:
     AVCodecParameters* m_codecParams;
@@ -464,11 +474,40 @@ private:
     float m_lastFrameDynamicPeak = 0.0f;
 
     void releaseHdrContexts();
+    void releaseOutBufferPool();
+    AVFrame* allocPooledVideoFrame(AVPixelFormat fmt, int width, int height);
+    bool initHardwareDeviceDecoder(AVCodecID codecId, AVCodecContext*& outCtx, const AVCodec*& outCodec);
     bool toneMapFrame(const AVFrame* srcFrame, int targetW, int targetH,
                       const naikav::video::HdrToneMapSettings& settings,
                       const naikav::video::ColorAdjustSettings& color);
+    void resolveFrameToneMap(const AVFrame* srcFrame,
+                             const naikav::video::HdrToneMapSettings& settings,
+                             const naikav::video::ColorAdjustSettings& color,
+                             ResolvedFrameToneMap& out,
+                             bool updateDynamicTracker);
     bool colorAdjustFrame(const AVFrame* srcFrame, int targetW, int targetH,
                           const naikav::video::ColorAdjustSettings& color);
+
+    bool m_preferRgba32 = false;
+    bool m_nativeP010Supported = false;
+    bool m_gpuZeroCopyEnabled = false;
+    bool m_gpuShaderToneMapEnabled = false;
+    void* m_externalD3d11Device = nullptr;
+    void (*m_d3d11LockFn)(void*) = nullptr;
+    void (*m_d3d11UnlockFn)(void*) = nullptr;
+    void* m_d3d11LockCtx = nullptr;
+    std::shared_ptr<void> m_d3d11LockGuard;
+    ResolvedFrameToneMap m_lastResolvedToneMap{};
+    AVBufferPool* m_outBufferPool = nullptr;
+    AVPixelFormat m_outPoolFmt = AV_PIX_FMT_NONE;
+    int m_outPoolWidth = 0;
+    int m_outPoolHeight = 0;
+
+    AVBufferRef* m_hwDeviceCtx = nullptr;
+    AVHWDeviceType m_hwDeviceType = AV_HWDEVICE_TYPE_NONE;
+    AVPixelFormat m_hwPixFmtWanted = AV_PIX_FMT_NONE;
+    bool m_hwNegotiatedActive = false;
+    AVPixelFormat m_colorDstFormat = AV_PIX_FMT_NONE;
 
     std::atomic<double> m_currentFramePts;
     std::atomic<bool> m_flushRequested;
@@ -478,9 +517,15 @@ private:
     int m_hardwareRecoveryAttempts;
     MetricRing<256>& m_decodeTimeRing;
     MetricRing<256>& m_convertTimeRing;
+    MetricRing<256>* m_decodeSubmitRing = nullptr;
     std::atomic<bool>& m_profilingEnabled;
     std::chrono::steady_clock::time_point m_decodeStart;
     bool m_hasDecodeStart = false;
+    int m_requestedThreadCount = 0;
+    int m_dav1dMaxFrameDelay = -1;
+    float m_lastDecodeUs = 0.0f;
+    float m_lastDecodeSubmitUs = 0.0f;
+    std::atomic<float> m_lastConvertUs{0.0f};
 
     // Live pointer to the demuxer's seek-generation counter (see
     // Demuxer::attachSeekGeneration / m_seekGeneration comment in
@@ -513,6 +558,36 @@ public:
 
     bool init();
 
+    // Enable direct RGBA32 output on tone-mapped/color-adjusted paths so SDL3
+    // uploads natively to D3D11/OpenGL/GLES2 without CPU RGB24->RGBA32 conversion.
+    void setPreferRgba32(bool enable) { m_preferRgba32 = enable; }
+    // Allow native P010LE 10-bit passthrough when the SDL renderer natively supports it.
+    void setNativeP010Supported(bool enable) { m_nativeP010Supported = enable; }
+    void setDecodeSubmitTimeRing(MetricRing<256>* ring) { m_decodeSubmitRing = ring; }
+    void setThreadCount(int threads) { m_requestedThreadCount = (threads >= 0) ? threads : 0; }
+    void setDav1dMaxFrameDelay(int delay) { m_dav1dMaxFrameDelay = delay; }
+    int getEffectiveThreadCount() const { return m_codecCtx ? m_codecCtx->thread_count : m_requestedThreadCount; }
+    float getLastDecodeUs() const { return m_lastDecodeUs; }
+    float getLastDecodeSubmitUs() const { return m_lastDecodeSubmitUs; }
+    float getLastConvertUs() const { return m_lastConvertUs.load(std::memory_order_relaxed); }
+    // Allow passing D3D11VA hardware frames directly to GPU without CPU readback.
+    void setGpuZeroCopyEnabled(bool enable) { m_gpuZeroCopyEnabled = enable; }
+    // Allow passing YUV/10-bit frames directly to GPU pixel shaders for HDR/color adjustments.
+    void setGpuShaderToneMapEnabled(bool enable) { m_gpuShaderToneMapEnabled = enable; }
+    // Share SDL's ID3D11Device* and immediate-context mutex with D3D11VA decoding.
+    void setExternalD3d11Device(void* device, void (*lockFn)(void*),
+                                void (*unlockFn)(void*), void* lockCtx,
+                                std::shared_ptr<void> lockGuard = nullptr) {
+        m_externalD3d11Device = device;
+        m_d3d11LockFn = lockFn;
+        m_d3d11UnlockFn = unlockFn;
+        m_d3d11LockCtx = lockCtx;
+        m_d3d11LockGuard = std::move(lockGuard);
+    }
+    const ResolvedFrameToneMap& getLastResolvedToneMap() const {
+        return m_lastResolvedToneMap;
+    }
+
     // Must be called before decodeNextFrame() is first used from another
     // thread, since the decode loop isn't synchronized with this pointer
     // assignment. See m_seekGeneration above.
@@ -521,6 +596,11 @@ public:
     // Decode the next video frame from the queue.
     // Returns true if a frame was successfully decoded and stored in m_yuvFrame.
     bool decodeNextFrame();
+    void setCatchupFastSkip(bool skipNonRef) {
+        if (m_codecCtx) {
+            m_codecCtx->skip_frame = skipNonRef ? AVDISCARD_NONREF : AVDISCARD_DEFAULT;
+        }
+    }
     
     void flush();
     // displayWidth/displayHeight are the size, in pixels, of the area the
@@ -574,15 +654,38 @@ public:
     // Current adaptive tone-map scale (1.0 = full target). Diagnostic.
     float adaptiveToneMapScale() const { return m_adaptiveScale.scale(); }
 
+    AVPixelFormat hwPixFmtWanted() const { return m_hwPixFmtWanted; }
+    void setHwNegotiatedActive(bool active) { m_hwNegotiatedActive = active; }
+    bool isLastFrameToneMapped() const { return m_lastFrameToneMapped; }
+
     // Getters
     AVFrame* getYUVFrame() const { return m_yuvFrame; }
     double getCurrentFramePts() const { return m_currentFramePts.load(std::memory_order_relaxed); }
     int getWidth() const { return m_codecCtx ? m_codecCtx->width : 0; }
     int getHeight() const { return m_codecCtx ? m_codecCtx->height : 0; }
+    int getTargetWidth() const { return m_allocatedTargetWidth > 0 ? m_allocatedTargetWidth : getWidth(); }
+    int getTargetHeight() const { return m_allocatedTargetHeight > 0 ? m_allocatedTargetHeight : getHeight(); }
     bool isSeeking() const { return m_seeking.load(); }
     void setSeeking(bool seeking) { m_seeking.store(seeking); }
     std::string getPixelFormatName() const;
-    bool isHardware() const { return m_codecCtx ? isHardwareDecoder(m_codecCtx->codec) : false; }
+    std::string getDecoderName() const {
+        if (!m_codecCtx || !m_codecCtx->codec || !m_codecCtx->codec->name) {
+            return "unknown";
+        }
+        std::string base(m_codecCtx->codec->name);
+        if (m_hwDeviceType != AV_HWDEVICE_TYPE_NONE && m_hwNegotiatedActive) {
+            const char* hwName = av_hwdevice_get_type_name(m_hwDeviceType);
+            if (hwName) {
+                return base + " (" + hwName + ")";
+            }
+        }
+        return base;
+    }
+    bool isHardware() const {
+        if (!m_codecCtx) return false;
+        return (m_hwDeviceType != AV_HWDEVICE_TYPE_NONE && m_hwNegotiatedActive) ||
+               isHardwareDecoder(m_codecCtx->codec);
+    }
     ColorPipelineInfo getColorInfo() const;
 };
 

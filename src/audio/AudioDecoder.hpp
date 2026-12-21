@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <mutex>
 #include <string>
+#include <chrono>
 #include "core/ThreadSafeQueue.hpp"
 #include "audio/dsp/DspChain.hpp"
 #include "audio/dsp/Limiter.hpp"
@@ -102,6 +103,9 @@ private:
     // Audio Clock synchronization variables
     double m_clock; // Current audio clock (in seconds)
     std::mutex m_clockMutex;
+    double m_lastRawClockSec = 0.0;
+    double m_lastReturnedClockSec = 0.0;
+    std::chrono::steady_clock::time_point m_lastRawClockTp{};
 
     // Frames of this buffer already handed to the device at the moment
     // m_clock was last written. The clock and the buffer offset are two
@@ -157,6 +161,7 @@ private:
     std::atomic<uint64_t> m_callbackCount{0};
     std::atomic<uint64_t> m_silenceInjections{0};
     std::atomic<uint64_t> m_silenceBytes{0};
+    std::atomic<bool> m_outputDrained{false};
 
     // Which decodeAndResample() exit path produced a silent block, so an
     // underrun can be attributed rather than guessed at.
@@ -444,6 +449,7 @@ public:
     uint64_t getCallbackCount() const { return m_callbackCount.load(std::memory_order_relaxed); }
     uint64_t getSilenceInjectionCount() const { return m_silenceInjections.load(std::memory_order_relaxed); }
     uint64_t getSilenceBytes() const { return m_silenceBytes.load(std::memory_order_relaxed); }
+    bool isOutputDrained() const { return m_outputDrained.load(std::memory_order_acquire); }
     uint64_t getQueueEmptyCount() const { return m_queueEmptyCount.load(std::memory_order_relaxed); }
     // Decoded audio frames dropped for lateness. Non-zero means audible
     // discontinuities that the silence counters above do NOT cover.

@@ -544,6 +544,8 @@ bool AudioDecoder::init() {
         SDL_SetAudioStreamFrequencyRatio(m_audioStream, m_playbackSpeed.load());
     }
 
+    m_outputDrained.store(false, std::memory_order_release);
+
     std::cout << "Audio initialized successfully. Target format: " << m_outSampleRate
               << "Hz, 16-bit PCM, " << getOutputChannelLayoutName() << std::endl;
     return true;
@@ -551,6 +553,10 @@ bool AudioDecoder::init() {
 
 void AudioDecoder::start() {
     if (m_audioStream) {
+        {
+            std::lock_guard<std::mutex> lock(m_clockMutex);
+            m_lastRawClockTp = std::chrono::steady_clock::now();
+        }
         SDL_ResumeAudioStreamDevice(m_audioStream);
         m_paused = false;
     }
@@ -565,6 +571,10 @@ void AudioDecoder::pause() {
 
 void AudioDecoder::resume() {
     if (m_audioStream) {
+        {
+            std::lock_guard<std::mutex> lock(m_clockMutex);
+            m_lastRawClockTp = std::chrono::steady_clock::now();
+        }
         SDL_ResumeAudioStreamDevice(m_audioStream);
         m_paused = false;
     }
@@ -579,9 +589,14 @@ void AudioDecoder::stop() {
 
 void AudioDecoder::flush() {
     m_flushRequested = true;
+    m_outputDrained.store(false, std::memory_order_release);
     if (m_audioStream) {
         SDL_ClearAudioStream(m_audioStream);
     }
+    std::lock_guard<std::mutex> lock(m_clockMutex);
+    m_lastRawClockTp = std::chrono::steady_clock::now();
+    m_lastRawClockSec = m_clock;
+    m_lastReturnedClockSec = m_clock;
 }
 
 double AudioDecoder::getAudioClock() {
@@ -590,68 +605,58 @@ double AudioDecoder::getAudioClock() {
         queuedBytes = SDL_GetAudioStreamQueued(m_audioStream);
     }
 
+    const auto now = std::chrono::steady_clock::now();
     std::lock_guard<std::mutex> lock(m_clockMutex);
 
-    // Calculate precise current clock position
-    // Base clock is the time at the start of the decoded frame
     double baseClock = m_clock;
-
-    // m_audioBufferIndex counts bytes consumed from the internal float
-    // buffer (4 bytes/sample), but queuedBytes comes from SDL in the S16
-    // device format (2 bytes/sample) -- the two are different units since
-    // Phase 2a's float-internal / dithered-truncate-to-S16 conversion.
-    // Reconcile them in frames (channel-interleaved sample groups), which
-    // is format-agnostic.
     const int internalBytesPerFrame = m_outChannels * static_cast<int>(sizeof(float));
     const int outputBytesPerFrame = m_outChannels * m_outputBytesPerSample;
     if (internalBytesPerFrame <= 0 || outputBytesPerFrame <= 0 || m_outSampleRate <= 0) {
         return baseClock;
     }
 
-    // m_clockFrameOffset is published under this same mutex alongside
-    // m_clock, so the two always describe the same instant. Reading
-    // m_audioBufferIndex directly here instead let a caller observe a
-    // freshly-reset offset next to the previous frame's base PTS.
     int64_t playedFrames = m_clockFrameOffset;
     int64_t queuedFrames = static_cast<int64_t>(queuedBytes) / outputBytesPerFrame;
     playedFrames -= queuedFrames;
-
-    // NOT compensated for the DSP chain's lookahead latency, deliberately.
-    //
-    // The limiters downstream of this clock do delay the audio by
-    // getLatencyFrames() without delaying its timestamp, so in principle
-    // the clock runs that far ahead of what is audible. Subtracting it
-    // here made video playback drop frames, and the mechanism is specific
-    // to how this offset is built: m_clockFrameOffset restarts at 0 for
-    // every decoded buffer, so once queuedFrames and the lookahead are
-    // both subtracted the result spends longer clamped at zero -- the
-    // clock sits perfectly still at baseClock for an extra few
-    // milliseconds of every buffer, then jumps.
-    //
-    // main.cpp presents at most one frame per render iteration and frees
-    // any others whose PTS has already passed, so a clock that stalls and
-    // jumps turns evenly-paced frames into bursts and silently discards
-    // the ones in between. Trading 3ms of AV-sync accuracy for that is a
-    // bad deal, and the correct fix (deriving the clock from frames
-    // actually consumed, so it advances smoothly and can absorb a latency
-    // offset) is a bigger change than the accuracy is worth here.
-    //
-    // getLatencyFrames()/getLookaheadFrames() remain available for a
-    // caller that wants the figure. m_dspLatencyFrames is still tracked
-    // and exposed via getDspLatencyFrames() for diagnostics.
-
     if (playedFrames < 0) {
         playedFrames = 0;
     }
 
-    double offsetTime = static_cast<double>(playedFrames) / m_outSampleRate;
+    const double rawClock = baseClock + (static_cast<double>(playedFrames) / m_outSampleRate);
+    if (std::fabs(rawClock - m_lastRawClockSec) > 1e-6 ||
+        m_lastRawClockTp.time_since_epoch().count() == 0) {
+        m_lastRawClockSec = rawClock;
+        m_lastRawClockTp = now;
+        // Clamp downward only within a small callback window; reset cleanly if rawClock jumped.
+        if (std::fabs(rawClock - m_lastReturnedClockSec) >= 0.04) {
+            m_lastReturnedClockSec = rawClock;
+        }
+    }
 
-    return baseClock + offsetTime;
+    double result = rawClock;
+    if (!m_paused.load(std::memory_order_relaxed) && m_audioStream && queuedBytes > 0) {
+        const double speed = static_cast<double>(m_playbackSpeed.load(std::memory_order_relaxed));
+        const double dt = std::chrono::duration<double>(now - m_lastRawClockTp).count();
+        // Interpolate smoothly between audio callbacks (up to 16 ms), anchored to rawClock
+        // so rounding jitter never accumulates forward drift.
+        if (dt > 0.0) {
+            result += (std::min)(dt * speed, 0.016 * speed);
+        }
+        if (result < m_lastReturnedClockSec && (m_lastReturnedClockSec - result) < 0.020) {
+            result = m_lastReturnedClockSec;
+        }
+    }
+    m_lastReturnedClockSec = result;
+    return result;
 }
 
 void AudioDecoder::setClock(double seconds) {
+    m_outputDrained.store(false, std::memory_order_release);
     std::lock_guard<std::mutex> lock(m_clockMutex);
     m_clock = seconds;
+    m_lastRawClockSec = seconds;
+    m_lastReturnedClockSec = seconds;
+    m_lastRawClockTp = std::chrono::steady_clock::now();
 }
 
 void AudioDecoder::decodeAndResample() {
@@ -1026,6 +1031,7 @@ void AudioDecoder::sdlAudioStreamCallback(void* userdata, SDL_AudioStream* strea
                 self->decodeAndResample();
                 if (self->m_audioBufferSize == 0) {
                     // If queues are starved or file ended, output silence
+                    self->m_outputDrained.store(true, std::memory_order_release);
                     self->m_silenceInjections.fetch_add(1, std::memory_order_relaxed);
                     self->m_silenceBytes.fetch_add(static_cast<uint64_t>(len),
                                                    std::memory_order_relaxed);
@@ -1052,6 +1058,7 @@ void AudioDecoder::sdlAudioStreamCallback(void* userdata, SDL_AudioStream* strea
                 // through.
                 break;
             }
+            self->m_outputDrained.store(false, std::memory_order_release);
 
             const float* src = reinterpret_cast<const float*>(self->m_audioBuffer.data() + self->m_audioBufferIndex);
 

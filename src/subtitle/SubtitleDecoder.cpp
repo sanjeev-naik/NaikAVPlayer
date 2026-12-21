@@ -3,10 +3,8 @@
 #include "core/LocalPathGuard.hpp"
 #include <iostream>
 #include <fstream>
-#include <sstream>
 #include <algorithm>
 #include <cstring>
-#include <cstdio>
 #include <iterator>
 
 namespace naikav {
@@ -27,7 +25,6 @@ void SubtitleDecoder::reset() {
     }
     m_events.clear();
     m_isExternal = false;
-    m_externalFilePath.clear();
     m_timeBase = {0, 1};
     m_startTime = 0;
 }
@@ -280,7 +277,6 @@ bool SubtitleDecoder::loadExternalFile(const std::string& filepath) {
                 return a.startPts < b.startPts;
             });
             m_isExternal = true;
-            m_externalFilePath = filepath;
             return true;
         }
     } else if (ext == ".ass" || ext == ".ssa") {
@@ -290,7 +286,6 @@ bool SubtitleDecoder::loadExternalFile(const std::string& filepath) {
                 return a.startPts < b.startPts;
             });
             m_isExternal = true;
-            m_externalFilePath = filepath;
             return true;
         }
     }
@@ -408,7 +403,6 @@ bool SubtitleDecoder::loadExternalFile(const std::string& filepath) {
             return a.startPts < b.startPts;
         });
         m_isExternal = true;
-        m_externalFilePath = filepath;
         return true;
     }
 

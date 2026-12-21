@@ -26,9 +26,17 @@ extern "C" {
 
 struct DecodedFrame {
     AVFrame* frame = nullptr;
+    uint64_t frameId = 0;
     double pts = 0.0;
     int width = 0;
     int height = 0;
+    int targetWidth = 0;
+    int targetHeight = 0;
+    ResolvedFrameToneMap toneMap{};
+    float decodeUs = 0.0f;
+    float decodeSubmitUs = 0.0f;
+    std::chrono::steady_clock::time_point decodeDoneTp{};
+    std::chrono::steady_clock::time_point enqueueTime{};
 };
 
 extern bool g_videoThreadEnabled;
@@ -134,6 +142,7 @@ private:
     // Atomic: also written by the video thread when a seek catch-up finishes
     std::atomic<double> m_videoClock; // in seconds
     std::atomic<double> m_lastSystemTime;
+    std::atomic<bool> m_audioDrainedAtEof{false};
     
     float m_volume;
     std::atomic<float> m_playbackSpeed{1.0f};
@@ -191,11 +200,13 @@ private:
     mutable std::mutex m_videoInfoCacheMutex;
     mutable ColorPipelineInfo m_cachedColorInfo;
     mutable std::string m_cachedPixelFormat{"unknown"};
+    mutable std::string m_cachedDecoderName{"unknown"};
     mutable bool m_cachedIsHardware = false;
     mutable int m_cachedVideoWidth = 0;
     mutable int m_cachedVideoHeight = 0;
     mutable bool m_colorInfoCached = false;
     mutable bool m_pixelFormatCached = false;
+    mutable bool m_decoderNameCached = false;
     mutable bool m_isHardwareCached = false;
     mutable bool m_videoWidthCached = false;
     mutable bool m_videoHeightCached = false;
@@ -205,6 +216,7 @@ private:
         std::lock_guard<std::mutex> lock(m_videoInfoCacheMutex);
         m_colorInfoCached = false;
         m_pixelFormatCached = false;
+        m_decoderNameCached = false;
         m_isHardwareCached = false;
         m_videoWidthCached = false;
         m_videoHeightCached = false;
@@ -250,6 +262,23 @@ private:
     std::atomic<float> m_hdrSourcePeakNits{0.0f};
     std::atomic<bool> m_hdrDynamicMetadata{true};
     std::atomic<bool> m_hdrAdaptiveResolution{true};
+    std::atomic<bool> m_lastFrameToneMapped{false};
+    bool m_preferRgba32{false};
+    bool m_nativeP010Supported{false};
+    bool m_gpuZeroCopyEnabled{false};
+    bool m_gpuShaderToneMapEnabled{false};
+    int m_videoThreadCount{0};
+    int m_dav1dMaxFrameDelay{-1};
+    std::atomic<uint64_t> m_loopCount{0};
+    std::atomic<bool> m_loopPendingFirstFrame{false};
+    std::chrono::steady_clock::time_point m_loopStartTp{};
+    std::atomic<double> m_lastLoopLatencyMs{0.0};
+    std::atomic<double> m_lastLoopEofTimestampSec{0.0};
+    void* m_externalD3d11Device{nullptr};
+    void (*m_d3d11LockFn)(void*){nullptr};
+    void (*m_d3d11UnlockFn)(void*){nullptr};
+    void* m_d3d11LockCtx{nullptr};
+    std::shared_ptr<void> m_d3d11LockGuard;
 
     // Picture adjustment. Same threading story as the HDR settings above
     // -- written from the UI thread, read once per frame on the video
@@ -282,6 +311,7 @@ private:
     // Late-frame dropping. Touched only by the video thread, so plain
     // ints. See shouldDropLateFrame() for what these mean.
     int m_consecutiveLateDrops = 0;
+    bool m_overloadSkipNonRef = false;
     
 
     // How far behind the master clock a freshly decoded frame has to be
@@ -289,13 +319,11 @@ private:
     // scheduling jitter never trips it -- roughly six frames at 60 fps,
     // three at 24 -- since a frame that is merely a little late is still
     // worth showing.
-    static constexpr double kLateFrameDropSeconds = 0.10;
+    // Only drop freshly-decoded frames if far behind (>= 500 ms) so bursty
+    // software decoders (e.g. 4K60 AV1 libdav1d) never enter a drop cascade.
+    static constexpr double kLateFrameDropSeconds = 0.50;
 
-    // Ceiling on how many frames in a row may be dropped this way. Under
-    // sustained overload the drop test would otherwise keep winning and
-    // the picture would freeze while the audio ran on; forcing one frame
-    // through every so often keeps the video moving, just at a lower rate.
-    static constexpr int kMaxConsecutiveLateDrops = 8;
+    static constexpr int kMaxConsecutiveLateDrops = 2;
     // Holds the audio clock at the starting line until the video pipeline
     // has a frame to show. See prerollVideo() for why.
     void prerollVideo();
@@ -394,7 +422,6 @@ private:
     double getSystemTimeInSeconds() const;
     
     // Timing instrumentation (in microseconds)
-    std::atomic<uint64_t> m_videoDecodeTimeUs{0};
     std::atomic<uint64_t> m_audioDecodeTimeUs{0};
     std::atomic<uint64_t> m_videoRenderTimeUs{0};
     std::atomic<uint64_t> m_presentTimeUs{0};
@@ -445,13 +472,45 @@ public:
     PlayerState getState() const { return m_state; }
     const std::string& getFilename() const { return m_filename; }
     double getCurrentTime();
+    // Side-effect-free clock read for background decode/sync threads (never triggers EOF loop seek).
+    double getPlaybackClockForSync();
     double getDuration() const;
     int getVideoWidth() const;
     int getVideoHeight() const;
     std::string getVideoCodecName() const;
     std::string getVideoPixelFormat() const;
+    std::string getVideoDecoderName() const;
+    double getVideoFrameRate() const { return m_demuxer ? m_demuxer->getVideoFrameRate() : 0.0; }
     ColorPipelineInfo getColorInfo() const;
     bool isVideoHardware() const;
+    void setPreferRgba32(bool enable) { m_preferRgba32 = enable; }
+    void setNativeP010Supported(bool enable) { m_nativeP010Supported = enable; }
+    void setGpuZeroCopyEnabled(bool enable) { m_gpuZeroCopyEnabled = enable; }
+    void setGpuShaderToneMapEnabled(bool enable) { m_gpuShaderToneMapEnabled = enable; }
+    void setVideoThreadCount(int threads) { m_videoThreadCount = (threads >= 0) ? threads : 0; }
+    void setDav1dMaxFrameDelay(int delay) { m_dav1dMaxFrameDelay = delay; }
+    int getVideoEffectiveThreadCount() const {
+        return m_videoDecoder ? m_videoDecoder->getEffectiveThreadCount() : m_videoThreadCount;
+    }
+    uint64_t getLoopCount() const { return m_loopCount.load(std::memory_order_relaxed); }
+    double getLastLoopLatencyMs() const { return m_lastLoopLatencyMs.load(std::memory_order_relaxed); }
+    void notifyFirstPostLoopFramePresented() {
+        if (m_loopPendingFirstFrame.exchange(false, std::memory_order_acq_rel)) {
+            const double ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - m_loopStartTp).count();
+            m_lastLoopLatencyMs.store(ms, std::memory_order_relaxed);
+        }
+    }
+    void setExternalD3d11Device(void* device, void (*lockFn)(void*),
+                                void (*unlockFn)(void*), void* lockCtx,
+                                std::shared_ptr<void> lockGuard = nullptr) {
+        m_externalD3d11Device = device;
+        m_d3d11LockFn = lockFn;
+        m_d3d11UnlockFn = unlockFn;
+        m_d3d11LockCtx = lockCtx;
+        m_d3d11LockGuard = std::move(lockGuard);
+    }
+    bool isLastFrameToneMapped() const { return m_lastFrameToneMapped.load(std::memory_order_relaxed); }
     bool isSeeking() const;
     bool isCatchingUp() const { return m_catchupMode.load() != SeekCatchupMode::NONE; }
     // Base position for relative seeks: the pending catch-up target if one is
@@ -613,12 +672,6 @@ public:
     std::vector<float> getWaveformSamples() const {
         std::lock_guard<std::mutex> lock(m_audioDecoderMutex);
         return (m_hasAudio && m_audioDecoder) ? m_audioDecoder->getWaveformSamples() : std::vector<float>{};
-    }
-    void setAudioVisualizerActive(bool active) {
-        std::lock_guard<std::mutex> lock(m_audioDecoderMutex);
-        if (m_audioDecoder) {
-            m_audioDecoder->setVisualizerActive(active);
-        }
     }
     static int getSpectrumNumBins() { return AudioDecoder::getSpectrumNumBins(); }
     double getSpectrumBinFrequencyHz(int bin) const {
