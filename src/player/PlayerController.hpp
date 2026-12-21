@@ -134,7 +134,7 @@ private:
     std::unique_ptr<Demuxer> m_externalAudioDemuxer;
     ThreadSafeQueue<AVPacket*> m_dummyVideoQueue{1};
     
-    bool m_hasAudio;
+    std::atomic<bool> m_hasAudio;
     bool m_hasVideo;
 
 
