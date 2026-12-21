@@ -246,10 +246,16 @@ bool VideoDecoder::initHardwareDeviceDecoder(AVCodecID codecId,
       }
     }
 #endif
+#ifdef _WIN32
     if (!hwDev &&
         (av_hwdevice_ctx_create(&hwDev, type, nullptr, nullptr, 0) < 0 || !hwDev)) {
       continue;
     }
+#else
+    if (av_hwdevice_ctx_create(&hwDev, type, nullptr, nullptr, 0) < 0 || !hwDev) {
+      continue;
+    }
+#endif
 
 #ifdef _WIN32
     if (type == AV_HWDEVICE_TYPE_D3D11VA && m_codecParams) {
@@ -314,14 +320,17 @@ bool VideoDecoder::initHardwareDeviceDecoder(AVCodecID codecId,
           // Cache D3D11 decoder profiles per ID3D11VideoDevice/ID3D11Device so
           // unsupported codecs (e.g. AV1 on Gen9.5) fail without re-enumerating.
           static std::mutex s_profileCacheMutex;
-          static ID3D11Device *s_cachedDevice = nullptr;
-          static std::vector<GUID> s_cachedProfiles;
 
           bool profileSupported = false;
+          auto matchesRequired = [&requiredProfile](const GUID &prof) {
+            return std::memcmp(&prof, &requiredProfile, sizeof(GUID)) == 0;
+          };
           {
+            static const ID3D11Device *s_cachedDevice = nullptr;
+            static std::vector<GUID> s_cachedProfiles;
             std::lock_guard<std::mutex> cacheLock(s_profileCacheMutex);
             if (!m_externalD3d11Device ||
-                s_cachedDevice != static_cast<ID3D11Device *>(m_externalD3d11Device) ||
+                s_cachedDevice != static_cast<const ID3D11Device *>(m_externalD3d11Device) ||
                 s_cachedProfiles.empty()) {
               std::vector<GUID> probed;
               const UINT profileCount =
@@ -335,29 +344,17 @@ bool VideoDecoder::initHardwareDeviceDecoder(AVCodecID codecId,
                 }
               }
               if (m_externalD3d11Device) {
-                s_cachedDevice = static_cast<ID3D11Device *>(m_externalD3d11Device);
+                s_cachedDevice = static_cast<const ID3D11Device *>(m_externalD3d11Device);
                 s_cachedProfiles = std::move(probed);
-                for (const auto &prof : s_cachedProfiles) {
-                  if (std::memcmp(&prof, &requiredProfile, sizeof(GUID)) == 0) {
-                    profileSupported = true;
-                    break;
-                  }
-                }
+                profileSupported = std::any_of(
+                    s_cachedProfiles.begin(), s_cachedProfiles.end(), matchesRequired);
               } else {
-                for (const auto &prof : probed) {
-                  if (std::memcmp(&prof, &requiredProfile, sizeof(GUID)) == 0) {
-                    profileSupported = true;
-                    break;
-                  }
-                }
+                profileSupported = std::any_of(
+                    probed.begin(), probed.end(), matchesRequired);
               }
             } else {
-              for (const auto &prof : s_cachedProfiles) {
-                if (std::memcmp(&prof, &requiredProfile, sizeof(GUID)) == 0) {
-                  profileSupported = true;
-                  break;
-                }
-              }
+              profileSupported = std::any_of(
+                  s_cachedProfiles.begin(), s_cachedProfiles.end(), matchesRequired);
             }
           }
           if (!profileSupported) {
@@ -517,6 +514,7 @@ bool VideoDecoder::init() {
     }
 #endif
 
+    // cppcheck-suppress knownConditionTrueFalse
     if (!codecCtx && !skipVendorCandidates) {
       if (cid == AV_CODEC_ID_H264) {
         candidates = h264Candidates;

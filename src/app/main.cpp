@@ -2289,10 +2289,10 @@ int main(int argc, char *argv[]) {
                        << formatStatsJson(computeBenchStats(benchAvDriftMs))
                        << ",\n"
                        << [&]() -> std::string {
-        std::vector<double> absDrift;
-        absDrift.reserve(benchAvDriftMs.size());
-        for (double v : benchAvDriftMs)
-          absDrift.push_back(std::fabs(v));
+        std::vector<double> absDrift(benchAvDriftMs.size());
+        std::transform(benchAvDriftMs.begin(), benchAvDriftMs.end(),
+                       absDrift.begin(),
+                       [](double v) { return std::fabs(v); });
         return std::string("  \"abs_av_drift_ms\": ") +
                formatStatsJson(computeBenchStats(std::move(absDrift))) + ",\n";
       }() << "  \"seek_latency_ms\": "
