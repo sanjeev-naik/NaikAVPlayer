@@ -153,6 +153,18 @@ public:
         m_directNv12Tex = nullptr;
         m_directNv12W = 0;
         m_directNv12H = 0;
+        m_vpOutSdlTex = nullptr;
+        m_vpOutView = nullptr;
+        m_vpOutTex = nullptr;
+        m_videoProcessor = nullptr;
+        m_videoEnum = nullptr;
+        m_videoContext = nullptr;
+        m_videoDevice = nullptr;
+        m_vpSrcW = 0;
+        m_vpSrcH = 0;
+        m_vpDstW = 0;
+        m_vpDstH = 0;
+        m_vpFailed = false;
         m_hdrLutSrv = nullptr;
         m_hdrLutTex = nullptr;
         m_rasterState = nullptr;
@@ -272,6 +284,18 @@ public:
 
         const bool hdrActive = (params.hdrTransfer != HdrTransfer::None);
         const bool colorAdjActive = !params.colorAdjust.isNeutral();
+        if (frame->format == AV_PIX_FMT_D3D11 && frame->data[0] &&
+            !hdrActive && !colorAdjActive &&
+            (srcW > 3840 || srcH > 2160) &&
+            targetW < srcW && targetH < srcH) {
+            if (tryVideoProcessorDownscale(frame, srcW, srcH, targetW, targetH)) {
+                m_hasCachedShaderFrame = false;
+                outDirectTex = m_vpOutSdlTex;
+                outWidth = targetW;
+                outHeight = targetH;
+                return true;
+            }
+        }
         if (frame->format == AV_PIX_FMT_D3D11 && frame->data[0] &&
             !hdrActive && !colorAdjActive && targetW == srcW && targetH == srcH) {
             auto* decTex = reinterpret_cast<ID3D11Texture2D*>(frame->data[0]);
@@ -466,6 +490,18 @@ public:
         // Fast zero-shader path: unpadded SDR HW NV12 frame with neutral color controls.
         const bool hdrActive = (params.hdrTransfer != HdrTransfer::None);
         const bool colorAdjActive = !params.colorAdjust.isNeutral();
+        if (frame->format == AV_PIX_FMT_D3D11 && frame->data[0] &&
+            !hdrActive && !colorAdjActive &&
+            (srcW > 3840 || srcH > 2160) &&
+            targetW < srcW && targetH < srcH) {
+            if (tryVideoProcessorDownscale(frame, srcW, srcH, targetW, targetH)) {
+                m_hasCachedShaderFrame = false;
+                outTexture = m_vpOutSdlTex;
+                outWidth = targetW;
+                outHeight = targetH;
+                return true;
+            }
+        }
         if (frame->format == AV_PIX_FMT_D3D11 && frame->data[0] &&
             !hdrActive && !colorAdjActive && targetW == srcW && targetH == srcH) {
             auto* decTex = reinterpret_cast<ID3D11Texture2D*>(frame->data[0]);
@@ -734,6 +770,20 @@ private:
     SDL_Texture* m_shaderOutSdlTex = nullptr;
     int m_shaderOutW = 0;
     int m_shaderOutH = 0;
+
+    // Hardware D3D11 VideoProcessor downscale path for >4K SDR HW surfaces
+    ID3D11VideoDevice* m_videoDevice = nullptr;
+    ID3D11VideoContext* m_videoContext = nullptr;
+    ID3D11VideoProcessorEnumerator* m_videoEnum = nullptr;
+    ID3D11VideoProcessor* m_videoProcessor = nullptr;
+    ID3D11Texture2D* m_vpOutTex = nullptr;
+    ID3D11VideoProcessorOutputView* m_vpOutView = nullptr;
+    SDL_Texture* m_vpOutSdlTex = nullptr;
+    int m_vpSrcW = 0;
+    int m_vpSrcH = 0;
+    int m_vpDstW = 0;
+    int m_vpDstH = 0;
+    bool m_vpFailed = false;
 
     bool loadD3DCompile() {
         m_compilerDll = LoadLibraryA("d3dcompiler_47.dll");
@@ -1324,6 +1374,214 @@ float4 PSMain(VSOut inp) : SV_Target {
         }
         m_shaderOutW = 0;
         m_shaderOutH = 0;
+
+        releaseVideoProcessorResources();
+    }
+
+    void releaseVideoProcessorResources() {
+        if (m_vpOutSdlTex) {
+            SDL_DestroyTexture(m_vpOutSdlTex);
+            m_vpOutSdlTex = nullptr;
+        }
+        if (m_vpOutView) {
+            m_vpOutView->Release();
+            m_vpOutView = nullptr;
+        }
+        if (m_vpOutTex) {
+            m_vpOutTex->Release();
+            m_vpOutTex = nullptr;
+        }
+        if (m_videoProcessor) {
+            m_videoProcessor->Release();
+            m_videoProcessor = nullptr;
+        }
+        if (m_videoEnum) {
+            m_videoEnum->Release();
+            m_videoEnum = nullptr;
+        }
+        if (m_videoContext) {
+            m_videoContext->Release();
+            m_videoContext = nullptr;
+        }
+        if (m_videoDevice) {
+            m_videoDevice->Release();
+            m_videoDevice = nullptr;
+        }
+        m_vpSrcW = 0;
+        m_vpSrcH = 0;
+        m_vpDstW = 0;
+        m_vpDstH = 0;
+        m_vpFailed = false;
+    }
+
+    bool tryVideoProcessorDownscale(const AVFrame* frame,
+                                    int srcW, int srcH,
+                                    int dstW, int dstH) {
+        if (m_vpFailed) {
+            return false;
+        }
+        auto* decTex = reinterpret_cast<ID3D11Texture2D*>(frame->data[0]);
+        const UINT sliceIdx = static_cast<UINT>(reinterpret_cast<intptr_t>(frame->data[1]));
+        if (!decTex || srcW <= 0 || srcH <= 0 || dstW <= 0 || dstH <= 0) {
+            return false;
+        }
+
+        if (!m_videoDevice) {
+            if (FAILED(m_device->QueryInterface(__uuidof(ID3D11VideoDevice),
+                                                reinterpret_cast<void**>(&m_videoDevice))) ||
+                !m_videoDevice) {
+                m_vpFailed = true;
+                return false;
+            }
+        }
+        if (!m_videoContext) {
+            if (FAILED(m_context->QueryInterface(__uuidof(ID3D11VideoContext),
+                                                 reinterpret_cast<void**>(&m_videoContext))) ||
+                !m_videoContext) {
+                m_vpFailed = true;
+                return false;
+            }
+        }
+
+        const bool needRebuild = (!m_videoProcessor || !m_vpOutSdlTex || !m_vpOutView ||
+                                  m_vpSrcW != srcW || m_vpSrcH != srcH ||
+                                  m_vpDstW != dstW || m_vpDstH != dstH);
+        if (needRebuild) {
+            if (m_vpOutSdlTex) {
+                SDL_DestroyTexture(m_vpOutSdlTex);
+                m_vpOutSdlTex = nullptr;
+            }
+            if (m_vpOutView) {
+                m_vpOutView->Release();
+                m_vpOutView = nullptr;
+            }
+            if (m_vpOutTex) {
+                m_vpOutTex->Release();
+                m_vpOutTex = nullptr;
+            }
+            if (m_videoProcessor) {
+                m_videoProcessor->Release();
+                m_videoProcessor = nullptr;
+            }
+            if (m_videoEnum) {
+                m_videoEnum->Release();
+                m_videoEnum = nullptr;
+            }
+
+            D3D11_VIDEO_PROCESSOR_CONTENT_DESC contentDesc{};
+            contentDesc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+            contentDesc.InputWidth = static_cast<UINT>(srcW);
+            contentDesc.InputHeight = static_cast<UINT>(srcH);
+            contentDesc.OutputWidth = static_cast<UINT>(dstW);
+            contentDesc.OutputHeight = static_cast<UINT>(dstH);
+            contentDesc.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
+
+            if (FAILED(m_videoDevice->CreateVideoProcessorEnumerator(&contentDesc, &m_videoEnum)) ||
+                !m_videoEnum) {
+                m_vpFailed = true;
+                return false;
+            }
+            if (FAILED(m_videoDevice->CreateVideoProcessor(m_videoEnum, 0, &m_videoProcessor)) ||
+                !m_videoProcessor) {
+                m_vpFailed = true;
+                return false;
+            }
+
+            D3D11_TEXTURE2D_DESC outDesc{};
+            outDesc.Width = static_cast<UINT>(dstW);
+            outDesc.Height = static_cast<UINT>(dstH);
+            outDesc.MipLevels = 1;
+            outDesc.ArraySize = 1;
+            outDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            outDesc.SampleDesc.Count = 1;
+            outDesc.Usage = D3D11_USAGE_DEFAULT;
+            outDesc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+            if (FAILED(m_device->CreateTexture2D(&outDesc, nullptr, &m_vpOutTex)) || !m_vpOutTex) {
+                m_vpFailed = true;
+                return false;
+            }
+
+            D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC outViewDesc{};
+            outViewDesc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+            outViewDesc.Texture2D.MipSlice = 0;
+            if (FAILED(m_videoDevice->CreateVideoProcessorOutputView(
+                    m_vpOutTex, m_videoEnum, &outViewDesc, &m_vpOutView)) ||
+                !m_vpOutView) {
+                m_vpFailed = true;
+                return false;
+            }
+
+            SDL_PropertiesID props = SDL_CreateProperties();
+            SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_FORMAT_NUMBER, SDL_PIXELFORMAT_BGRA32);
+            SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_ACCESS_NUMBER, SDL_TEXTUREACCESS_STATIC);
+            SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_WIDTH_NUMBER, dstW);
+            SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_HEIGHT_NUMBER, dstH);
+            SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_COLORSPACE_NUMBER, SDL_COLORSPACE_SRGB);
+            SDL_SetPointerProperty(props, SDL_PROP_TEXTURE_CREATE_D3D11_TEXTURE_POINTER, m_vpOutTex);
+            m_vpOutSdlTex = SDL_CreateTextureWithProperties(m_renderer, props);
+            SDL_DestroyProperties(props);
+            if (!m_vpOutSdlTex) {
+                m_vpFailed = true;
+                return false;
+            }
+
+            m_vpSrcW = srcW;
+            m_vpSrcH = srcH;
+            m_vpDstW = dstW;
+            m_vpDstH = dstH;
+        }
+
+        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC inViewDesc{};
+        inViewDesc.FourCC = 0;
+        inViewDesc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+        inViewDesc.Texture2D.MipSlice = 0;
+        inViewDesc.Texture2D.ArraySlice = sliceIdx;
+        ID3D11VideoProcessorInputView* inView = nullptr;
+        if (FAILED(m_videoDevice->CreateVideoProcessorInputView(
+                decTex, m_videoEnum, &inViewDesc, &inView)) ||
+            !inView) {
+            return false;
+        }
+
+        const bool fullRange = (frame->color_range == AVCOL_RANGE_JPEG);
+        const bool isBt601 = (frame->colorspace == AVCOL_SPC_BT470BG ||
+                              frame->colorspace == AVCOL_SPC_SMPTE170M);
+        D3D11_VIDEO_PROCESSOR_COLOR_SPACE inCs{};
+        inCs.Usage = 0;
+        inCs.RGB_Range = 0;
+        inCs.YCbCr_Matrix = isBt601 ? 0u : 1u;
+        inCs.YCbCr_xvYCC = 0;
+        inCs.Nominal_Range = fullRange ? 1u : 2u;
+        m_videoContext->VideoProcessorSetStreamColorSpace(m_videoProcessor, 0, &inCs);
+
+        D3D11_VIDEO_PROCESSOR_COLOR_SPACE outCs{};
+        outCs.Usage = 0;
+        outCs.RGB_Range = 0;
+        outCs.YCbCr_Matrix = 1u;
+        outCs.YCbCr_xvYCC = 0;
+        outCs.Nominal_Range = 1u;
+        m_videoContext->VideoProcessorSetOutputColorSpace(m_videoProcessor, &outCs);
+
+        RECT srcRect{0, 0, srcW, srcH};
+        RECT dstRect{0, 0, dstW, dstH};
+        m_videoContext->VideoProcessorSetStreamFrameFormat(
+            m_videoProcessor, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
+        m_videoContext->VideoProcessorSetStreamAutoProcessingMode(m_videoProcessor, 0, FALSE);
+        m_videoContext->VideoProcessorSetStreamSourceRect(m_videoProcessor, 0, TRUE, &srcRect);
+        m_videoContext->VideoProcessorSetStreamDestRect(m_videoProcessor, 0, TRUE, &dstRect);
+        m_videoContext->VideoProcessorSetOutputTargetRect(m_videoProcessor, TRUE, &dstRect);
+
+        D3D11_VIDEO_PROCESSOR_STREAM stream{};
+        stream.Enable = TRUE;
+        stream.pInputSurface = inView;
+        const HRESULT hr = m_videoContext->VideoProcessorBlt(
+            m_videoProcessor, m_vpOutView, 0, 1, &stream);
+        inView->Release();
+        if (FAILED(hr)) {
+            m_vpFailed = true;
+            return false;
+        }
+        return true;
     }
 
     bool ensureDirectNv12Output(int w, int h, SDL_Colorspace cs) {
