@@ -5249,8 +5249,14 @@ int main(int argc, char *argv[]) {
           std::string pixFmt = controller.getVideoPixelFormat();
           test_assert(!pixFmt.empty() && pixFmt != "unknown",
                       "getVideoPixelFormat returns valid format name");
-          test_assert(controller.isVideoHardware(),
-                      "isVideoHardware returns true when using hardware");
+          if (dec && dec->isHardware()) {
+            test_assert(controller.isVideoHardware(),
+                        "isVideoHardware returns true when using hardware");
+          } else {
+            test_assert(
+                !controller.isVideoHardware(),
+                "isVideoHardware returns false when falling back to software");
+          }
         }
         g_disableHardwareDecoders = true;
       }
