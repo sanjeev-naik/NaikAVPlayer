@@ -686,6 +686,7 @@ int main(int argc, char *argv[]) {
 
   // Initialize player modules
   PlayerController controller;
+  controller.setWaitFirstFrameClockAnchor(true);
   controller.setPreferRgba32(rendererSupportsRgba32);
   controller.setNativeP010Supported(rendererSupportsP010);
 #ifdef _WIN32
@@ -1758,6 +1759,7 @@ int main(int argc, char *argv[]) {
           if (videoUpdatedThisIter) {
             currentFramePresented = true;
             controller.notifyFirstPostLoopFramePresented();
+            controller.notifyFirstVideoFramePresented(currentFrame.pts);
             if (benchTraceFile.is_open()) {
               const double msNow =
                   std::chrono::duration<double, std::milli>(

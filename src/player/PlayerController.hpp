@@ -143,6 +143,8 @@ private:
     std::atomic<double> m_videoClock; // in seconds
     std::atomic<double> m_lastSystemTime;
     std::atomic<bool> m_audioDrainedAtEof{false};
+    std::atomic<bool> m_waitFirstFrameClockAnchor{false};
+    std::atomic<bool> m_pendingFirstVideoFrameClock{false};
     
     float m_volume;
     std::atomic<float> m_playbackSpeed{1.0f};
@@ -499,6 +501,18 @@ public:
             const double ms = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - m_loopStartTp).count();
             m_lastLoopLatencyMs.store(ms, std::memory_order_relaxed);
+        }
+    }
+    void setWaitFirstFrameClockAnchor(bool enabled) {
+        m_waitFirstFrameClockAnchor.store(enabled, std::memory_order_relaxed);
+    }
+    void notifyFirstVideoFramePresented(double pts) {
+        if (m_pendingFirstVideoFrameClock.exchange(false, std::memory_order_acq_rel)) {
+            if (!m_hasAudio && m_state == PlayerState::PLAYING &&
+                m_catchupMode.load(std::memory_order_relaxed) == SeekCatchupMode::NONE) {
+                m_videoClock.store(pts >= 0.0 ? pts : 0.0, std::memory_order_relaxed);
+                m_lastSystemTime.store(getSystemTimeInSeconds(), std::memory_order_relaxed);
+            }
         }
     }
     void setExternalD3d11Device(void* device, void (*lockFn)(void*),

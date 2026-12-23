@@ -239,6 +239,10 @@ bool PlayerController::openFile(const std::string& filename, bool resetPlaylist)
 
         m_videoClock = 0.0;
         m_lastSystemTime = getSystemTimeInSeconds();
+        m_pendingFirstVideoFrameClock.store(
+            m_waitFirstFrameClockAnchor.load(std::memory_order_relaxed) &&
+                m_hasVideo && !m_hasAudio,
+            std::memory_order_relaxed);
         m_state = PlayerState::OPENED;
 
         return true;
@@ -626,6 +630,7 @@ void PlayerController::instantSeek(double seconds) {
     m_videoClock = seconds;
     m_lastSystemTime = getSystemTimeInSeconds();
     m_audioDrainedAtEof.store(false, std::memory_order_relaxed);
+    m_pendingFirstVideoFrameClock.store(false, std::memory_order_relaxed);
 
     // Resume playing state & release decoding before optional video preroll so audio
     // waits for the first decoded frame at the new position instead of starting early.
@@ -724,6 +729,7 @@ void PlayerController::stop() {
     m_hasVideo = false;
     m_videoClock = 0.0;
     m_audioDrainedAtEof.store(false, std::memory_order_relaxed);
+    m_pendingFirstVideoFrameClock.store(false, std::memory_order_relaxed);
     invalidateVideoInfoCache();
     // Nothing has been converted for the next file yet, so stop reporting
     // the previous one's output size.
@@ -735,6 +741,9 @@ void PlayerController::stop() {
 void PlayerController::updateClockForVideoOnly() {
     if (m_catchupMode.load() != SeekCatchupMode::NONE) {
         return; // clock is frozen while catching up; reset when it lands
+    }
+    if (m_pendingFirstVideoFrameClock.load(std::memory_order_relaxed)) {
+        return; // keep clock anchored until the first frame is actually presented
     }
     if (m_state == PlayerState::PLAYING && !m_hasAudio) {
         double now = getSystemTimeInSeconds();
