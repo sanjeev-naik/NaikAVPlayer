@@ -513,14 +513,15 @@ function(setup_target_dependencies TARGET_NAME)
                 COMMAND ${CMAKE_COMMAND} -E copy
                     $<TARGET_FILE:SDL3::SDL3-shared>
                     $<TARGET_FILE_DIR:${TARGET_NAME}>/lib
-                COMMENT "Copying SDL3 .so to lib/ directory for ${TARGET_NAME}..."
+                COMMAND ${CMAKE_COMMAND} -E create_symlink
+                    $<TARGET_FILE_NAME:SDL3::SDL3-shared>
+                    $<TARGET_FILE_DIR:${TARGET_NAME}>/lib/$<TARGET_SONAME_FILE_NAME:SDL3::SDL3-shared>
+                COMMENT "Copying SDL3 .so and SONAME symlink to lib/ directory for ${TARGET_NAME}..."
             )
             if(NOT FFMPEG_USE_SYSTEM)
                 add_custom_command(TARGET ${TARGET_NAME} POST_BUILD
-                    COMMAND ${CMAKE_COMMAND} -E copy_directory
-                        "${FFMPEG_DIR}/lib"
-                        $<TARGET_FILE_DIR:${TARGET_NAME}>/lib
-                    COMMENT "Copying FFmpeg .so files to lib/ directory for ${TARGET_NAME}..."
+                    COMMAND cp -a "${FFMPEG_DIR}/lib/." "$<TARGET_FILE_DIR:${TARGET_NAME}>/lib/"
+                    COMMENT "Copying FFmpeg .so files (preserving symlinks) to lib/ directory for ${TARGET_NAME}..."
                 )
             endif()
         endif()
@@ -747,6 +748,32 @@ install(TARGETS NaikAVPlayer
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
 
+if(TARGET_PLATFORM_LINUX)
+    # Install SDL3 and (when bundled) FFmpeg shared libraries alongside the
+    # binary in <bindir>/lib so INSTALL_RPATH ($ORIGIN/lib) resolves cleanly
+    # after `cmake --install` without depending on the build tree.
+    install(FILES $<TARGET_FILE:SDL3::SDL3-shared>
+        DESTINATION ${CMAKE_INSTALL_BINDIR}/lib
+    )
+    install(CODE "
+        file(CREATE_LINK \"$<TARGET_FILE_NAME:SDL3::SDL3-shared>\"
+            \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_BINDIR}/lib/$<TARGET_SONAME_FILE_NAME:SDL3::SDL3-shared>\"
+            SYMBOLIC)
+    ")
+    if(NOT FFMPEG_USE_SYSTEM)
+        install(DIRECTORY "${FFMPEG_DIR}/lib/"
+            DESTINATION ${CMAKE_INSTALL_BINDIR}/lib
+            PATTERN "pkgconfig" EXCLUDE
+        )
+    endif()
+    install(FILES assets/app_icon.bmp
+        DESTINATION ${CMAKE_INSTALL_BINDIR}/assets
+    )
+    install(DIRECTORY assets/fonts/
+        DESTINATION ${CMAKE_INSTALL_BINDIR}/assets/fonts
+    )
+endif()
+
 install(DIRECTORY assets/fonts/
     DESTINATION ${CMAKE_INSTALL_DATADIR}/NaikAVPlayer/fonts
 )
@@ -765,10 +792,11 @@ if(TARGET_PLATFORM_LINUX)
 Type=Application
 Name=NaikAVPlayer
 Comment=Lightweight C++ media player
-Exec=${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_BINDIR}/NaikAVPlayer
+Exec=${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_BINDIR}/NaikAVPlayer %U
 Icon=naikavplayer
 Terminal=false
-Categories=AudioVideo;Player;
+Categories=AudioVideo;Video;Audio;Player;
+MimeType=video/mp4;video/x-matroska;video/webm;video/avi;video/quicktime;audio/mpeg;audio/flac;audio/wav;audio/ogg;audio/mp4;
 ")
 
     install(FILES "${DESKTOP_FILE}"

@@ -259,15 +259,29 @@ The `RelWithDebInfo` and `MinSizeRel` build types are also supported.
 **Windows MSI Installer:**
 Generate a self-contained Windows x64 MSI installer (`dist/installer/NaikAVPlayer_<Version>_x64.msi`) via `generate_msi.bat` (or `.\generate_msi.ps1`, including `-Offline` mode). The WiX v5 installer maintains a constant `UpgradeCode`, avoids duplicate Windows Installed Apps entries across same-version rebuilds and upgrades, displays `ExistingInstallDlg` (`Upgrade`, `Repair`, `Reinstall`, `Uninstall`, `Cancel`, with downgrade blocking and corrupted-install detection), and stores user settings (`player_settings.txt`), playlists (`playlist.m3u8`), ImGui state (`imgui.ini`), and screenshots (`screenshots/`) under `%APPDATA%\NaikAVPlayer\`. See [README_INSTALLER.md](README_INSTALLER.md) for full details.
 
-**Linux (`/usr/local/`):**
+**Linux Debian/Ubuntu `.deb` Installer (Recommended):**
+Build a self-contained `.deb` package (`dist/linux/naikavplayer_<Version>_<arch>.deb`) installed under `/opt/naikavplayer/` with a `/usr/bin/naikavplayer` symlink, desktop launcher (with `%U` and `MimeType=`), icon, and documentation/licenses:
+```bash
+./generate_deb.sh
+# Options: --build-dir <dir> | --output-dir <dir> | --skip-build
+
+sudo apt install ./dist/linux/naikavplayer_1.0.0_amd64.deb
+naikavplayer
+sudo apt remove naikavplayer
+```
+The script verifies with `readelf`/`ldd` that `RUNPATH` is `$ORIGIN/lib` with no build-tree path leaks or missing shared libraries before packing, and emits a matching `.sha256` checksum.
+
+**Linux (`/usr/local/` via `cmake --install`):**
 ```bash
 sudo cmake --install build
 ```
+Installs `NaikAVPlayer`, `libSDL3.so*` (with SONAME symlink), bundled FFmpeg `.so*` (preserving symlinks), `assets/app_icon.bmp`, and `assets/fonts/` into `<bindir>/lib` and `<bindir>/assets` so `INSTALL_RPATH ($ORIGIN/lib)` resolves without the build tree.
 
-**Linux Uninstall:**
+**Linux Uninstall (`cmake --install` builds):**
 ```bash
 sudo cmake --build build --target uninstall
 ```
+*(Do not rename a CMake build directory after configuring — `install_manifest.txt` and `cmake_uninstall.cmake` record the configured build path.)*
 
 ---
 
@@ -478,9 +492,10 @@ src/
 ├── playlist/  header-only queue/repeat/shuffle/M3U8 module (see Section 5f)
 ├── subtitle/  SubtitleDecoder.{hpp,cpp}, SubtitleTrack.hpp — decoding, parsing, sync, sanitization
 ├── ui/        PlayerUI.{hpp,cpp} — ImGui controls dock, diagnostics HUD, audio panel, subtitle overlay
-└── video/     VideoDecoder.{hpp,cpp}, ToneMapper.hpp, ColorAdjust.hpp, FrameExporter.hpp — HW/SW decode, frame conversion, HDR→SDR tone mapping, picture adjustment, PNG screenshot export
+└── video/     VideoDecoder.{hpp,cpp}, D3D11VideoProcessor.hpp, ToneMapper.hpp, ColorAdjust.hpp, FrameExporter.hpp — HW/SW decode, D3D11 zero-copy/HLSL/VideoProcessorBlt (Windows), frame conversion, HDR→SDR tone mapping, picture adjustment, PNG screenshot export
 
 installer/     Package.wxs, CustomUI.wxs, NaikMsiHelper.{cpp,def}, assets/ — WiX Toolset v5 Windows x64 MSI installer & native upgrade/uninstall helper
+generate_deb.sh — Linux Debian/Ubuntu (.deb) self-contained installer package builder
 ```
 
 
@@ -494,7 +509,7 @@ installer/     Package.wxs, CustomUI.wxs, NaikMsiHelper.{cpp,def}, assets/ — W
 ## 5. Hardware Acceleration & Dynamic Fallback
 
 - **Windows Decoders:** Tries `h264_d3d11va`, `h264_dxva2`, `h264_qsv`, `h264_cuvid`.
-- **Linux Decoders:** Tries `h264_v4l2m2m` (V4L2 M2M), `h264_vaapi`, `h264_qsv`, `h264_cuvid`.
+- **Linux Decoders:** Probes native `AVHWDeviceContext` backends (`VAAPI` with runtime `libva.so.2` `vaQueryConfigProfiles`/`VAEntrypointVLD` validation, then `DRM`) first, then codec-specific fallbacks (`h264_qsv`/`h264_cuvid`/`h264_v4l2m2m`, `hevc_v4l2m2m`/`hevc_qsv`/`hevc_cuvid`, `vp9_qsv`/`vp9_cuvid`, `av1_qsv`/`av1_cuvid`). `*_qsv` candidates are pre-checked with `AV_HWDEVICE_TYPE_QSV` before opening, and unsupported hardware profiles (such as AV1 on Intel Gen9.5) fall back cleanly to software (`libdav1d` / FFmpeg).
 - **Dynamic Software Fallback:** If hardware decoder initialization fails or encounters runtime surface mapping errors, the decoder pipeline releases the hardware context, configures software `h264`, and resubmits pending packets seamlessly without crashing or dropping playback state.
 - **Raspberry Pi 5 note:** The BCM2712 SoC has no hardware H.264 M2M decode block (only HEVC, via `rpi-hevc-dec`), so `h264_v4l2m2m` always fails to open for H.264 content on Pi 5 and the pipeline falls back to software `h264` decoding by design — see [Section 9](#9-troubleshooting).
 
