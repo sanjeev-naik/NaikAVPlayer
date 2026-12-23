@@ -1468,7 +1468,7 @@ void PlayerController::videoThreadLoop() {
 
             if (mode != SeekCatchupMode::NONE &&
                 framePts >= m_catchupTarget.load() - 0.005) {
-                finishCatchup(framePts);
+                finishCatchup(framePts, decodeEpoch);
             }
         } else if (!decoded) {
             // Never leave a catch-up hanging at end of stream: if the file
@@ -1476,7 +1476,7 @@ void PlayerController::videoThreadLoop() {
             if (m_catchupMode.load() != SeekCatchupMode::NONE &&
                 m_demuxer && m_demuxer->isEOF() && m_videoQueue.empty() &&
                 m_decodedFrameQueue.empty()) {
-                finishCatchup(m_catchupPos.load());
+                finishCatchup(m_catchupPos.load(), decodeEpoch);
             }
             // Sleep a little bit when queue is empty; keep catch-up wakeups snappy.
             const bool catchupWait = (m_catchupMode.load(std::memory_order_relaxed) != SeekCatchupMode::NONE);
@@ -1487,9 +1487,14 @@ void PlayerController::videoThreadLoop() {
 
 // The catch-up reached the seek target (or end of stream): re-sync the clocks
 // and hand control back to normal real-time playback.
-void PlayerController::finishCatchup(double resumePts) {
+void PlayerController::finishCatchup(double resumePts, uint64_t expectedEpoch) {
     std::lock_guard<std::mutex> lock(m_catchupMutex);
     if (m_catchupMode.load() == SeekCatchupMode::NONE) {
+        return;
+    }
+
+    uint64_t currentEpoch = m_catchupEpoch.load(std::memory_order_relaxed);
+    if (expectedEpoch != UINT64_MAX && expectedEpoch != currentEpoch) {
         return;
     }
 
@@ -1501,7 +1506,6 @@ void PlayerController::finishCatchup(double resumePts) {
         return;
     }
 
-    uint64_t currentEpoch = m_catchupEpoch.load(std::memory_order_relaxed);
     m_catchupMode.store(SeekCatchupMode::NONE);
     if (m_metrics->m_profilingEnabled.load(std::memory_order_relaxed)) {
         if (m_seekStartEpoch == currentEpoch) {

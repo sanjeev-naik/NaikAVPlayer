@@ -417,7 +417,7 @@ private:
     void applyGenrePresetIfEnabled();
     void videoThreadLoop();
     void instantSeek(double seconds);
-    void finishCatchup(double resumePts);
+    void finishCatchup(double resumePts, uint64_t expectedEpoch = UINT64_MAX);
 
     double getSystemTimeInSeconds() const;
     
