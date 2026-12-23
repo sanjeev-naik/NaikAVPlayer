@@ -2052,6 +2052,12 @@ int main(int argc, char *argv[]) {
         }
       } else if (windowMinimized || (vsync <= 0 && !renderUnpacedMode)) {
         SDL_Delay(5);
+#ifdef __linux__
+      } else if (vsync > 0 && !renderUnpacedMode && presentUs < 2000) {
+        // Guard against non-blocking VSync drivers (e.g., offscreen/headless GL
+        // or unthrottled Linux compositors) spinning at >1,000 presents/sec.
+        SDL_Delay(5);
+#endif
       }
 
     } catch (const std::exception &e) {

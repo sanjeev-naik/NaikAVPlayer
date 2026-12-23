@@ -15,6 +15,12 @@
 #endif
 #include <libavutil/hwcontext_d3d11va.h>
 #endif
+#ifdef __linux__
+#include <algorithm>
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 
 VideoDecoder::VideoDecoder(AVCodecParameters *codecParams, AVRational timeBase,
@@ -368,6 +374,146 @@ bool VideoDecoder::initHardwareDeviceDecoder(AVCodecID codecId,
 #else
     (void)skipDxva2;
 #endif
+#ifdef __linux__
+    if (type == AV_HWDEVICE_TYPE_VAAPI && m_codecParams) {
+      auto linuxVaapiSupportsCodec = [this, codecId]() -> bool {
+        // Stable libva public ABI values (verified via libva.so.2 vaProfileStr/vaEntrypointStr).
+        constexpr int kVAEntrypointVLD = 1;
+        constexpr int kVAProfileH264Main = 6;
+        constexpr int kVAProfileH264High = 7;
+        constexpr int kVAProfileH264ConstrainedBaseline = 13;
+        constexpr int kVAProfileHEVCMain = 17;
+        constexpr int kVAProfileHEVCMain10 = 18;
+        constexpr int kVAProfileVP9Profile0 = 19;
+        constexpr int kVAProfileVP9Profile2 = 21;
+        constexpr int kVAProfileAV1Profile0 = 32;
+        constexpr int kVAProfileAV1Profile1 = 33;
+
+        static std::mutex s_vaMutex;
+        static bool s_vaProbed = false;
+        static bool s_vaProbeValid = false;
+        static std::vector<int> s_vaVldProfiles;
+
+        {
+          std::lock_guard<std::mutex> lock(s_vaMutex);
+          if (!s_vaProbed) {
+            s_vaProbed = true;
+            void *libVa = dlopen("libva.so.2", RTLD_LAZY | RTLD_LOCAL);
+            void *libVaDrm = dlopen("libva-drm.so.2", RTLD_LAZY | RTLD_LOCAL);
+            if (libVa && libVaDrm) {
+              using GetDisplayDrmFn = void *(*)(int);
+              using InitFn = int (*)(void *, int *, int *);
+              using TermFn = int (*)(void *);
+              using MaxProfFn = int (*)(void *);
+              using QueryProfFn = int (*)(void *, int *, int *);
+              using MaxEpFn = int (*)(void *);
+              using QueryEpFn = int (*)(void *, int, int *, int *);
+
+              GetDisplayDrmFn fnGetDisplayDRM = nullptr;
+              InitFn fnInit = nullptr;
+              TermFn fnTerm = nullptr;
+              MaxProfFn fnMaxProf = nullptr;
+              QueryProfFn fnQueryProf = nullptr;
+              MaxEpFn fnMaxEp = nullptr;
+              QueryEpFn fnQueryEp = nullptr;
+              void *sym = nullptr;
+              sym = dlsym(libVaDrm, "vaGetDisplayDRM");
+              std::memcpy(&fnGetDisplayDRM, &sym, sizeof(sym));
+              sym = dlsym(libVa, "vaInitialize");
+              std::memcpy(&fnInit, &sym, sizeof(sym));
+              sym = dlsym(libVa, "vaTerminate");
+              std::memcpy(&fnTerm, &sym, sizeof(sym));
+              sym = dlsym(libVa, "vaMaxNumProfiles");
+              std::memcpy(&fnMaxProf, &sym, sizeof(sym));
+              sym = dlsym(libVa, "vaQueryConfigProfiles");
+              std::memcpy(&fnQueryProf, &sym, sizeof(sym));
+              sym = dlsym(libVa, "vaMaxNumEntrypoints");
+              std::memcpy(&fnMaxEp, &sym, sizeof(sym));
+              sym = dlsym(libVa, "vaQueryConfigEntrypoints");
+              std::memcpy(&fnQueryEp, &sym, sizeof(sym));
+
+              if (fnGetDisplayDRM && fnInit && fnTerm && fnMaxProf &&
+                  fnQueryProf && fnMaxEp && fnQueryEp) {
+                int fd = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
+                if (fd >= 0) {
+                  void *dpy = fnGetDisplayDRM(fd);
+                  int maj = 0, min = 0;
+                  if (dpy && fnInit(dpy, &maj, &min) == 0) {
+                    const int maxP = fnMaxProf(dpy);
+                    const int maxE = fnMaxEp(dpy);
+                    if (maxP > 0 && maxE > 0) {
+                      std::vector<int> profs(static_cast<size_t>(maxP), 0);
+                      int numP = 0;
+                      if (fnQueryProf(dpy, profs.data(), &numP) == 0 && numP > 0) {
+                        std::vector<int> eps(static_cast<size_t>(maxE), 0);
+                        for (int i = 0; i < numP; ++i) {
+                          int numE = 0;
+                          if (fnQueryEp(dpy, profs[static_cast<size_t>(i)], eps.data(), &numE) == 0) {
+                            for (int j = 0; j < numE; ++j) {
+                              if (eps[static_cast<size_t>(j)] == kVAEntrypointVLD) {
+                                s_vaVldProfiles.push_back(profs[static_cast<size_t>(i)]);
+                                break;
+                              }
+                            }
+                          }
+                        }
+                        s_vaProbeValid = true;
+                      }
+                    }
+                    fnTerm(dpy);
+                  }
+                  close(fd);
+                }
+              }
+            }
+          }
+          if (!s_vaProbeValid) {
+            return true; // Fail open if libva/renderD128 probe could not complete.
+          }
+        }
+
+        const AVPixFmtDescriptor *srcDesc = av_pix_fmt_desc_get(
+            static_cast<AVPixelFormat>(m_codecParams->format));
+        const int bitDepth =
+            (srcDesc && srcDesc->comp[0].depth > 0)
+                ? srcDesc->comp[0].depth
+                : (m_codecParams->bits_per_raw_sample > 8
+                       ? m_codecParams->bits_per_raw_sample
+                       : 8);
+        const bool is10Bit = (bitDepth > 8);
+        auto has = [&](int p) {
+          return std::find(s_vaVldProfiles.begin(), s_vaVldProfiles.end(), p) !=
+                 s_vaVldProfiles.end();
+        };
+
+        if (codecId == AV_CODEC_ID_H264) {
+          if (is10Bit) {
+            return false;
+          }
+          return has(kVAProfileH264High) || has(kVAProfileH264Main) ||
+                 has(kVAProfileH264ConstrainedBaseline);
+        } else if (codecId == AV_CODEC_ID_HEVC) {
+          return (is10Bit || m_codecParams->profile == 2)
+                     ? has(kVAProfileHEVCMain10)
+                     : has(kVAProfileHEVCMain);
+        } else if (codecId == AV_CODEC_ID_VP9) {
+          return (is10Bit || m_codecParams->profile == 2)
+                     ? has(kVAProfileVP9Profile2)
+                     : has(kVAProfileVP9Profile0);
+        } else if (codecId == AV_CODEC_ID_AV1) {
+          return has(kVAProfileAV1Profile0) || has(kVAProfileAV1Profile1);
+        }
+        return true;
+      };
+
+      if (!linuxVaapiSupportsCodec()) {
+        std::cout << "VA-API device does not advertise decode profile for codec "
+                  << avcodec_get_name(codecId) << "; skipping VA-API." << '\n';
+        av_buffer_unref(&hwDev);
+        continue;
+      }
+    }
+#endif
 
     AVCodecContext *ctx = avcodec_alloc_context3(hwCapableCodec);
     if (!ctx) {
@@ -532,8 +678,34 @@ bool VideoDecoder::init() {
     }
 
     if (candidates && numCandidates > 0) {
+#ifdef __linux__
+      bool linuxQsvDeviceChecked = false;
+      bool linuxQsvDeviceAvailable = false;
+#endif
       for (size_t i = 0; i < numCandidates; ++i) {
         const char *name = candidates[i];
+#ifdef __linux__
+        const bool isQsvCandidate =
+            (std::strstr(name, "_qsv") != nullptr);
+        if (isQsvCandidate) {
+          if (!linuxQsvDeviceChecked) {
+            linuxQsvDeviceChecked = true;
+            AVBufferRef *qsvTest = nullptr;
+            if (av_hwdevice_ctx_create(&qsvTest, AV_HWDEVICE_TYPE_QSV, nullptr,
+                                       nullptr, 0) >= 0 &&
+                qsvTest) {
+              linuxQsvDeviceAvailable = true;
+              av_buffer_unref(&qsvTest);
+            }
+          }
+          if (!linuxQsvDeviceAvailable) {
+            std::cerr << "Hardware decoder " << name
+                      << " unavailable (no QSV device), trying next..."
+                      << std::endl;
+            continue;
+          }
+        }
+#endif
         const AVCodec *candidate = avcodec_find_decoder_by_name(name);
         if (!candidate)
           continue;
@@ -1970,6 +2142,19 @@ bool VideoDecoder::convertFrame(ResolutionOption option,
   }
 
   // Fallback / scaling path: multi-threaded conversion and resize to YUV420P
+#ifdef __linux__
+  // On Linux (without GPU 10-bit shader passthrough), non-native 10/12-bit
+  // formats already require CPU sws_scale_frame(). Cap output to the display
+  // size (matching the HDR tone-map / color-adjust branches above) so 4K/8K
+  // 10-bit SDR streams avoid converting and uploading pixels the window drops.
+  if (!m_gpuShaderToneMapEnabled && option == ResolutionOption::ORIGINAL &&
+      displayWidth > 0 && displayHeight > 0 &&
+      (srcFrame->format == AV_PIX_FMT_YUV420P10LE ||
+       srcFrame->format == AV_PIX_FMT_P010LE ||
+       srcFrame->format == AV_PIX_FMT_YUV420P12LE)) {
+    capToDisplaySize(targetW, targetH, displayWidth, displayHeight);
+  }
+#endif
   if (srcFrame->width != m_allocatedWidth ||
       srcFrame->height != m_allocatedHeight ||
       srcFrame->format != m_allocatedFormat ||
