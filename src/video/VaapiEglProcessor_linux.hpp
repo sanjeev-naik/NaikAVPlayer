@@ -1146,6 +1146,7 @@ struct VaapiRenderParams {
     HdrTransfer hdrTransfer = HdrTransfer::None;
     float srcPeakNits = 1000.0f;
     float dstPeakNits = 100.0f;
+    // cppcheck-suppress unusedStructMember
     ColorAdjustSettings colorAdjust{};
 };
 
@@ -1157,18 +1158,18 @@ public:
     VaapiEglProcessor(const VaapiEglProcessor&) = delete;
     VaapiEglProcessor& operator=(const VaapiEglProcessor&) = delete;
 
-    bool isReady() const { return false; }
-    bool hasCachedFrame() const { return false; }
-    int cachedWidth() const { return 0; }
-    int cachedHeight() const { return 0; }
-    bool cachedIs10Bit() const { return false; }
+    static bool isReady() { return false; }
+    static bool hasCachedFrame() { return false; }
+    static int cachedWidth() { return 0; }
+    static int cachedHeight() { return 0; }
+    static bool cachedIs10Bit() { return false; }
 
-    bool init(SDL_Renderer*) { return false; }
-    void clearImageCache() {}
-    void clearCachedFrame() {}
-    void shutdown() {}
-    bool setFrame(const AVFrame*, const VaapiRenderParams&) { return false; }
-    bool drawCached(SDL_Renderer*, float, float, float, float, int, int) { return false; }
+    static bool init(SDL_Renderer*) { return false; }
+    static void clearImageCache() {}
+    static void clearCachedFrame() {}
+    static void shutdown() {}
+    static bool setFrame(const AVFrame*, const VaapiRenderParams&) { return false; }
+    static bool drawCached(SDL_Renderer*, float, float, float, float, int, int) { return false; }
 };
 
 } // namespace naikav::video

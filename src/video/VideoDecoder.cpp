@@ -22,7 +22,6 @@
 #include <unistd.h>
 #endif
 
-
 VideoDecoder::VideoDecoder(AVCodecParameters *codecParams, AVRational timeBase,
                            int64_t startTime,
                            ThreadSafeQueue<AVPacket *> &queue,
@@ -37,21 +36,20 @@ VideoDecoder::VideoDecoder(AVCodecParameters *codecParams, AVRational timeBase,
       m_allocatedTargetHeight(0), m_currentFramePts(0.0),
       m_flushRequested(false), m_startTimeSaved(false), m_seeking(false),
       m_consecutiveEagainCount(0), m_hardwareRecoveryAttempts(0),
-      m_decodeTimeRing(decodeTimeRing),
-      m_convertTimeRing(convertTimeRing),
-      m_profilingEnabled(profilingEnabled),
-      m_hasDecodeStart(false) {}
+      m_decodeTimeRing(decodeTimeRing), m_convertTimeRing(convertTimeRing),
+      m_profilingEnabled(profilingEnabled), m_hasDecodeStart(false) {}
 
 static MetricRing<256> g_dummyDecodeRing;
 static MetricRing<256> g_dummyConvertRing;
 static std::atomic<bool> g_dummyVideoDecoderProfilingEnabled{false};
 
-VideoDecoder::VideoDecoder(AVCodecParameters* codecParams, AVRational timeBase,
-                           int64_t startTime, ThreadSafeQueue<AVPacket*>& queue,
-                           std::atomic<uint64_t>* decodeTimeTracker)
-    : VideoDecoder(codecParams, timeBase, startTime, queue,
-                   g_dummyDecodeRing, g_dummyConvertRing, g_dummyVideoDecoderProfilingEnabled) {
-    (void)decodeTimeTracker;
+VideoDecoder::VideoDecoder(AVCodecParameters *codecParams, AVRational timeBase,
+                           int64_t startTime,
+                           ThreadSafeQueue<AVPacket *> &queue,
+                           std::atomic<uint64_t> *decodeTimeTracker)
+    : VideoDecoder(codecParams, timeBase, startTime, queue, g_dummyDecodeRing,
+                   g_dummyConvertRing, g_dummyVideoDecoderProfilingEnabled) {
+  (void)decodeTimeTracker;
 }
 
 VideoDecoder::~VideoDecoder() {
@@ -143,9 +141,9 @@ void VideoDecoder::readStreamHdrMetadata() {
     }
   }
   if (m_streamMasteringNits > 0.0f || m_streamContentLightNits > 0.0f) {
-    std::cout << "Stream HDR metadata: mastering peak "
-              << m_streamMasteringNits << " nits, MaxCLL "
-              << m_streamContentLightNits << " nits" << std::endl;
+    std::cout << "Stream HDR metadata: mastering peak " << m_streamMasteringNits
+              << " nits, MaxCLL " << m_streamContentLightNits << " nits"
+              << std::endl;
   }
 #endif
 }
@@ -178,22 +176,19 @@ bool VideoDecoder::initHardwareDeviceDecoder(AVCodecID codecId,
                                              const AVCodec *&outCodec) {
   // Prefer FFmpeg's built-in hwaccel-capable decoder over libdav1d for AV1
   // when probing hardware acceleration (libdav1d has no hwaccel configs).
-  const AVCodec *hwCapableCodec =
-      (codecId == AV_CODEC_ID_AV1)
-          ? avcodec_find_decoder_by_name("av1")
-          : avcodec_find_decoder(codecId);
+  const AVCodec *hwCapableCodec = (codecId == AV_CODEC_ID_AV1)
+                                      ? avcodec_find_decoder_by_name("av1")
+                                      : avcodec_find_decoder(codecId);
   if (!hwCapableCodec) {
     return false;
   }
 
   const AVHWDeviceType hwTypes[] = {
 #ifdef _WIN32
-      AV_HWDEVICE_TYPE_D3D11VA,
-      AV_HWDEVICE_TYPE_DXVA2,
+      AV_HWDEVICE_TYPE_D3D11VA, AV_HWDEVICE_TYPE_DXVA2,
 #endif
 #ifdef __linux__
-      AV_HWDEVICE_TYPE_VAAPI,
-      AV_HWDEVICE_TYPE_DRM,
+      AV_HWDEVICE_TYPE_VAAPI,   AV_HWDEVICE_TYPE_DRM,
 #endif
       AV_HWDEVICE_TYPE_NONE,
   };
@@ -230,8 +225,9 @@ bool VideoDecoder::initHardwareDeviceDecoder(AVCodecID codecId,
       hwDev = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_D3D11VA);
       if (hwDev) {
         auto *hwCtx = reinterpret_cast<AVHWDeviceContext *>(hwDev->data);
-        auto *d3d11Ctx = hwCtx ? static_cast<AVD3D11VADeviceContext *>(hwCtx->hwctx)
-                               : nullptr;
+        auto *d3d11Ctx =
+            hwCtx ? static_cast<AVD3D11VADeviceContext *>(hwCtx->hwctx)
+                  : nullptr;
         if (d3d11Ctx) {
           auto *extDev = static_cast<ID3D11Device *>(m_externalD3d11Device);
           extDev->AddRef();
@@ -241,7 +237,8 @@ bool VideoDecoder::initHardwareDeviceDecoder(AVCodecID codecId,
           d3d11Ctx->lock_ctx = m_d3d11LockCtx;
           // Leave BindFlags default (D3D11_BIND_DECODER) on decoder arrays:
           // D3D11VideoProcessor copies slices via CopySubresourceRegion to a
-          // single-slice SRV texture, avoiding Intel D3D11VA + SRV driver faults.
+          // single-slice SRV texture, avoiding Intel D3D11VA + SRV driver
+          // faults.
           d3d11Ctx->BindFlags = 0;
           if (av_hwdevice_ctx_init(hwDev) < 0) {
             av_buffer_unref(&hwDev);
@@ -254,11 +251,13 @@ bool VideoDecoder::initHardwareDeviceDecoder(AVCodecID codecId,
 #endif
 #ifdef _WIN32
     if (!hwDev &&
-        (av_hwdevice_ctx_create(&hwDev, type, nullptr, nullptr, 0) < 0 || !hwDev)) {
+        (av_hwdevice_ctx_create(&hwDev, type, nullptr, nullptr, 0) < 0 ||
+         !hwDev)) {
       continue;
     }
 #else
-    if (av_hwdevice_ctx_create(&hwDev, type, nullptr, nullptr, 0) < 0 || !hwDev) {
+    if (av_hwdevice_ctx_create(&hwDev, type, nullptr, nullptr, 0) < 0 ||
+        !hwDev) {
       continue;
     }
 #endif
@@ -266,23 +265,33 @@ bool VideoDecoder::initHardwareDeviceDecoder(AVCodecID codecId,
 #ifdef _WIN32
     if (type == AV_HWDEVICE_TYPE_D3D11VA && m_codecParams) {
       auto *hwCtx = reinterpret_cast<AVHWDeviceContext *>(hwDev->data);
-      auto *d3d11Ctx = hwCtx ? static_cast<AVD3D11VADeviceContext *>(hwCtx->hwctx)
-                             : nullptr;
+      auto *d3d11Ctx =
+          hwCtx ? static_cast<AVD3D11VADeviceContext *>(hwCtx->hwctx) : nullptr;
       if (d3d11Ctx && d3d11Ctx->video_device) {
         static const GUID kH264VldNoFgt = {
-            0x1b81be68, 0xa0c7, 0x11d3,
+            0x1b81be68,
+            0xa0c7,
+            0x11d3,
             {0xb9, 0x84, 0x00, 0xc0, 0x4f, 0x2e, 0x73, 0xc5}};
         static const GUID kHevcVldMain = {
-            0x5b11d51b, 0x2f4c, 0x4452,
+            0x5b11d51b,
+            0x2f4c,
+            0x4452,
             {0xbc, 0xc3, 0x09, 0xf2, 0xa1, 0x16, 0x0c, 0xc0}};
         static const GUID kHevcVldMain10 = {
-            0x107af0e0, 0xef1a, 0x4d19,
+            0x107af0e0,
+            0xef1a,
+            0x4d19,
             {0xab, 0xa8, 0x67, 0xa1, 0x63, 0x07, 0x3d, 0x13}};
         static const GUID kVp9VldProfile0 = {
-            0x463707f8, 0xa1d0, 0x4585,
+            0x463707f8,
+            0xa1d0,
+            0x4585,
             {0x87, 0x6d, 0x83, 0xaa, 0x6d, 0x60, 0xb8, 0x9e}};
         static const GUID kVp9VldProfile2 = {
-            0xa4c749ef, 0x6ecf, 0x48aa,
+            0xa4c749ef,
+            0x6ecf,
+            0x48aa,
             {0x84, 0x48, 0x50, 0xa7, 0xa1, 0x16, 0x5f, 0xf7}};
         static const GUID kAv1Profile0 = {
             0xb8be4ccb,
@@ -291,12 +300,11 @@ bool VideoDecoder::initHardwareDeviceDecoder(AVCodecID codecId,
             {0x8d, 0x59, 0xd6, 0xb8, 0xa6, 0xda, 0x5d, 0x2a}};
         const AVPixFmtDescriptor *srcDesc = av_pix_fmt_desc_get(
             static_cast<AVPixelFormat>(m_codecParams->format));
-        const int bitDepth =
-            (srcDesc && srcDesc->comp[0].depth > 0)
-                ? srcDesc->comp[0].depth
-                : (m_codecParams->bits_per_raw_sample > 8
-                       ? m_codecParams->bits_per_raw_sample
-                       : 8);
+        const int bitDepth = (srcDesc && srcDesc->comp[0].depth > 0)
+                                 ? srcDesc->comp[0].depth
+                                 : (m_codecParams->bits_per_raw_sample > 8
+                                        ? m_codecParams->bits_per_raw_sample
+                                        : 8);
         const bool is10Bit = (bitDepth > 8);
         GUID requiredProfile{};
         bool checkProfile = true;
@@ -324,7 +332,8 @@ bool VideoDecoder::initHardwareDeviceDecoder(AVCodecID codecId,
 
         if (checkProfile) {
           // Cache D3D11 decoder profiles per ID3D11VideoDevice/ID3D11Device so
-          // unsupported codecs (e.g. AV1 on Gen9.5) fail without re-enumerating.
+          // unsupported codecs (e.g. AV1 on Gen9.5) fail without
+          // re-enumerating.
           static std::mutex s_profileCacheMutex;
 
           bool profileSupported = false;
@@ -336,7 +345,8 @@ bool VideoDecoder::initHardwareDeviceDecoder(AVCodecID codecId,
             static std::vector<GUID> s_cachedProfiles;
             std::lock_guard<std::mutex> cacheLock(s_profileCacheMutex);
             if (!m_externalD3d11Device ||
-                s_cachedDevice != static_cast<const ID3D11Device *>(m_externalD3d11Device) ||
+                s_cachedDevice !=
+                    static_cast<const ID3D11Device *>(m_externalD3d11Device) ||
                 s_cachedProfiles.empty()) {
               std::vector<GUID> probed;
               const UINT profileCount =
@@ -344,23 +354,26 @@ bool VideoDecoder::initHardwareDeviceDecoder(AVCodecID codecId,
               probed.reserve(profileCount);
               for (UINT p = 0; p < profileCount; ++p) {
                 GUID prof{};
-                if (SUCCEEDED(
-                        d3d11Ctx->video_device->GetVideoDecoderProfile(p, &prof))) {
+                if (SUCCEEDED(d3d11Ctx->video_device->GetVideoDecoderProfile(
+                        p, &prof))) {
                   probed.push_back(prof);
                 }
               }
               if (m_externalD3d11Device) {
-                s_cachedDevice = static_cast<const ID3D11Device *>(m_externalD3d11Device);
+                s_cachedDevice =
+                    static_cast<const ID3D11Device *>(m_externalD3d11Device);
                 s_cachedProfiles = std::move(probed);
-                profileSupported = std::any_of(
-                    s_cachedProfiles.begin(), s_cachedProfiles.end(), matchesRequired);
+                profileSupported =
+                    std::any_of(s_cachedProfiles.begin(),
+                                s_cachedProfiles.end(), matchesRequired);
               } else {
-                profileSupported = std::any_of(
-                    probed.begin(), probed.end(), matchesRequired);
+                profileSupported =
+                    std::any_of(probed.begin(), probed.end(), matchesRequired);
               }
             } else {
-              profileSupported = std::any_of(
-                  s_cachedProfiles.begin(), s_cachedProfiles.end(), matchesRequired);
+              profileSupported =
+                  std::any_of(s_cachedProfiles.begin(), s_cachedProfiles.end(),
+                              matchesRequired);
             }
           }
           if (!profileSupported) {
@@ -377,7 +390,8 @@ bool VideoDecoder::initHardwareDeviceDecoder(AVCodecID codecId,
 #ifdef __linux__
     if (type == AV_HWDEVICE_TYPE_VAAPI && m_codecParams) {
       auto linuxVaapiSupportsCodec = [this, codecId]() -> bool {
-        // Stable libva public ABI values (verified via libva.so.2 vaProfileStr/vaEntrypointStr).
+        // Stable libva public ABI values (verified via libva.so.2
+        // vaProfileStr/vaEntrypointStr).
         constexpr int kVAEntrypointVLD = 1;
         constexpr int kVAProfileH264Main = 6;
         constexpr int kVAProfileH264High = 7;
@@ -401,7 +415,9 @@ bool VideoDecoder::initHardwareDeviceDecoder(AVCodecID codecId,
           int type;
           union {
             int32_t i;
+            // cppcheck-suppress unusedStructMember
             float f;
+            // cppcheck-suppress unusedStructMember
             void *p;
           } value;
         };
@@ -414,12 +430,12 @@ bool VideoDecoder::initHardwareDeviceDecoder(AVCodecID codecId,
                       "VASurfaceAttrib ABI size mismatch");
 
         static std::mutex s_vaMutex;
-        static bool s_vaProbed = false;
-        static bool s_vaProbeValid = false;
         static std::vector<VaProfileCaps> s_vaVldProfiles;
 
         {
           std::lock_guard<std::mutex> lock(s_vaMutex);
+          static bool s_vaProbed = false;
+          static bool s_vaProbeValid = false;
           if (!s_vaProbed) {
             s_vaProbed = true;
             void *libVa = dlopen("libva.so.2", RTLD_LAZY | RTLD_LOCAL);
@@ -432,9 +448,11 @@ bool VideoDecoder::initHardwareDeviceDecoder(AVCodecID codecId,
               using QueryProfFn = int (*)(void *, int *, int *);
               using MaxEpFn = int (*)(void *);
               using QueryEpFn = int (*)(void *, int, int *, int *);
-              using CreateCfgFn = int (*)(void *, int, int, void *, int, uint32_t *);
+              using CreateCfgFn =
+                  int (*)(void *, int, int, void *, int, uint32_t *);
               using DestroyCfgFn = int (*)(void *, uint32_t);
-              using QuerySurfAttrFn = int (*)(void *, uint32_t, VaSurfaceAttrib *, uint32_t *);
+              using QuerySurfAttrFn =
+                  int (*)(void *, uint32_t, VaSurfaceAttrib *, uint32_t *);
 
               GetDisplayDrmFn fnGetDisplayDRM = nullptr;
               InitFn fnInit = nullptr;
@@ -480,31 +498,43 @@ bool VideoDecoder::initHardwareDeviceDecoder(AVCodecID codecId,
                     if (maxP > 0 && maxE > 0) {
                       std::vector<int> profs(static_cast<size_t>(maxP), 0);
                       int numP = 0;
-                      if (fnQueryProf(dpy, profs.data(), &numP) == 0 && numP > 0) {
+                      if (fnQueryProf(dpy, profs.data(), &numP) == 0 &&
+                          numP > 0) {
                         std::vector<int> eps(static_cast<size_t>(maxE), 0);
                         for (int i = 0; i < numP; ++i) {
                           int numE = 0;
                           const int prof = profs[static_cast<size_t>(i)];
                           if (fnQueryEp(dpy, prof, eps.data(), &numE) == 0) {
                             for (int j = 0; j < numE; ++j) {
-                              if (eps[static_cast<size_t>(j)] == kVAEntrypointVLD) {
+                              if (eps[static_cast<size_t>(j)] ==
+                                  kVAEntrypointVLD) {
                                 VaProfileCaps caps{};
                                 caps.profile = prof;
-                                if (fnCreateCfg && fnDestroyCfg && fnQuerySurfAttr) {
+                                if (fnCreateCfg && fnDestroyCfg &&
+                                    fnQuerySurfAttr) {
                                   uint32_t cfg = 0;
                                   if (fnCreateCfg(dpy, prof, kVAEntrypointVLD,
                                                   nullptr, 0, &cfg) == 0) {
                                     uint32_t numAttrs = 0;
-                                    fnQuerySurfAttr(dpy, cfg, nullptr, &numAttrs);
+                                    fnQuerySurfAttr(dpy, cfg, nullptr,
+                                                    &numAttrs);
                                     if (numAttrs > 0 && numAttrs < 128) {
-                                      std::vector<VaSurfaceAttrib> attrs(numAttrs);
-                                      if (fnQuerySurfAttr(dpy, cfg, attrs.data(),
+                                      std::vector<VaSurfaceAttrib> attrs(
+                                          numAttrs);
+                                      if (fnQuerySurfAttr(dpy, cfg,
+                                                          attrs.data(),
                                                           &numAttrs) == 0) {
-                                        for (uint32_t a = 0; a < numAttrs; ++a) {
-                                          if (attrs[a].type == kVASurfaceAttribMaxWidth) {
-                                            caps.maxWidth = attrs[a].value.value.i;
-                                          } else if (attrs[a].type == kVASurfaceAttribMaxHeight) {
-                                            caps.maxHeight = attrs[a].value.value.i;
+                                        for (uint32_t a = 0; a < numAttrs;
+                                             ++a) {
+                                          if (attrs[a].type ==
+                                              kVASurfaceAttribMaxWidth) {
+                                            caps.maxWidth =
+                                                attrs[a].value.value.i;
+                                          } else if (
+                                              attrs[a].type ==
+                                              kVASurfaceAttribMaxHeight) {
+                                            caps.maxHeight =
+                                                attrs[a].value.value.i;
                                           }
                                         }
                                       }
@@ -529,18 +559,18 @@ bool VideoDecoder::initHardwareDeviceDecoder(AVCodecID codecId,
             }
           }
           if (!s_vaProbeValid) {
-            return true; // Fail open if libva/renderD128 probe could not complete.
+            return true; // Fail open if libva/renderD128 probe could not
+                         // complete.
           }
         }
 
         const AVPixFmtDescriptor *srcDesc = av_pix_fmt_desc_get(
             static_cast<AVPixelFormat>(m_codecParams->format));
-        const int bitDepth =
-            (srcDesc && srcDesc->comp[0].depth > 0)
-                ? srcDesc->comp[0].depth
-                : (m_codecParams->bits_per_raw_sample > 8
-                       ? m_codecParams->bits_per_raw_sample
-                       : 8);
+        const int bitDepth = (srcDesc && srcDesc->comp[0].depth > 0)
+                                 ? srcDesc->comp[0].depth
+                                 : (m_codecParams->bits_per_raw_sample > 8
+                                        ? m_codecParams->bits_per_raw_sample
+                                        : 8);
         const bool is10Bit = (bitDepth > 8);
         const int vidW = m_codecParams->width;
         const int vidH = m_codecParams->height;
@@ -579,8 +609,9 @@ bool VideoDecoder::initHardwareDeviceDecoder(AVCodecID codecId,
       };
 
       if (!linuxVaapiSupportsCodec()) {
-        std::cout << "VA-API device does not advertise decode profile for codec "
-                  << avcodec_get_name(codecId) << "; skipping VA-API." << '\n';
+        std::cout
+            << "VA-API device does not advertise decode profile for codec "
+            << avcodec_get_name(codecId) << "; skipping VA-API." << '\n';
         av_buffer_unref(&hwDev);
         continue;
       }
@@ -655,10 +686,10 @@ bool VideoDecoder::init() {
 
   const char *hevcCandidates[] = {
 #ifdef _WIN32
-      "hevc_qsv", "hevc_cuvid", "hevc_amf",
+      "hevc_qsv",     "hevc_cuvid", "hevc_amf",
 #endif
 #ifdef __linux__
-      "hevc_v4l2m2m", "hevc_qsv", "hevc_cuvid",
+      "hevc_v4l2m2m", "hevc_qsv",   "hevc_cuvid",
 #endif
   };
 
@@ -694,15 +725,17 @@ bool VideoDecoder::init() {
     }
 #else
     if (eligibleCodec && m_externalD3d11Device) {
-      // With a shared SDL D3D11 device, prefer D3D11VA first so decoded surfaces
-      // stay GPU-resident in VRAM for zero-copy rendering and HLSL tone mapping.
+      // With a shared SDL D3D11 device, prefer D3D11VA first so decoded
+      // surfaces stay GPU-resident in VRAM for zero-copy rendering and HLSL
+      // tone mapping.
       initHardwareDeviceDecoder(cid, codecCtx, codec);
     }
 #endif
 
     // When D3D11VA already inspected the shared GPU's supported decode profiles
     // and rejected AV1 (e.g. Intel Gen9.5 Iris Plus 655), skip redundant
-    // av1_qsv/cuvid/amf driver initialization probes that add ~450 ms startup latency.
+    // av1_qsv/cuvid/amf driver initialization probes that add ~450 ms startup
+    // latency.
     bool skipVendorCandidates = false;
 #ifdef _WIN32
     if (!codecCtx && cid == AV_CODEC_ID_AV1 && m_externalD3d11Device) {
@@ -714,7 +747,9 @@ bool VideoDecoder::init() {
         s_vendorDev = static_cast<ID3D11Device *>(m_externalD3d11Device);
         s_vendorId = 0;
         IDXGIDevice *dxgiDev = nullptr;
-        if (SUCCEEDED(s_vendorDev->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void **>(&dxgiDev))) && dxgiDev) {
+        if (SUCCEEDED(s_vendorDev->QueryInterface(
+                __uuidof(IDXGIDevice), reinterpret_cast<void **>(&dxgiDev))) &&
+            dxgiDev) {
           IDXGIAdapter *adapter = nullptr;
           if (SUCCEEDED(dxgiDev->GetAdapter(&adapter)) && adapter) {
             DXGI_ADAPTER_DESC desc{};
@@ -757,8 +792,7 @@ bool VideoDecoder::init() {
       for (size_t i = 0; i < numCandidates; ++i) {
         const char *name = candidates[i];
 #ifdef __linux__
-        const bool isQsvCandidate =
-            (std::strstr(name, "_qsv") != nullptr);
+        const bool isQsvCandidate = (std::strstr(name, "_qsv") != nullptr);
         if (isQsvCandidate) {
           if (!linuxQsvDeviceChecked) {
             linuxQsvDeviceChecked = true;
@@ -801,9 +835,10 @@ bool VideoDecoder::init() {
           bool isV4L2 = (candName.find("v4l2m2m") != std::string::npos);
 
           bool probeOk = true;
-          // DRY-RUN CHECK: Validate hardware session initialization for non-v4l2 decoders.
-          // For v4l2m2m (e.g. Raspberry Pi), sending raw extradata packets can cause
-          // kernel ioctl(VIDIOC_DQBUF) to block in uninterruptible sleep (D-state).
+          // DRY-RUN CHECK: Validate hardware session initialization for
+          // non-v4l2 decoders. For v4l2m2m (e.g. Raspberry Pi), sending raw
+          // extradata packets can cause kernel ioctl(VIDIOC_DQBUF) to block in
+          // uninterruptible sleep (D-state).
           if (!isV4L2) {
             AVPacket *testPkt = av_packet_alloc();
             if (m_codecParams->extradata && m_codecParams->extradata_size > 0) {
@@ -828,8 +863,9 @@ bool VideoDecoder::init() {
             bool sendOk =
                 (sendRet >= 0 || sendRet == AVERROR(EAGAIN) ||
                  sendRet == AVERROR_EOF || sendRet == AVERROR_INVALIDDATA);
-            bool receiveOk = (receiveRet >= 0 || receiveRet == AVERROR(EAGAIN) ||
-                              receiveRet == AVERROR_EOF);
+            bool receiveOk =
+                (receiveRet >= 0 || receiveRet == AVERROR(EAGAIN) ||
+                 receiveRet == AVERROR_EOF);
             probeOk = sendOk && receiveOk;
           }
 
@@ -883,7 +919,8 @@ bool VideoDecoder::init() {
 
     // Set threads count and timebase for decoding acceleration
     codecCtx->thread_count =
-        m_requestedThreadCount; // 0 = FFmpeg decides automatically based on core count
+        m_requestedThreadCount; // 0 = FFmpeg decides automatically based on
+                                // core count
     codecCtx->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
     codecCtx->pkt_timebase = m_timeBase;
 
@@ -902,8 +939,9 @@ bool VideoDecoder::init() {
     }
     av_dict_free(&codecOpts);
 
-    std::cout << "Using decoder: " << codec->name << " (software, threads="
-              << codecCtx->thread_count << ")" << std::endl;
+    std::cout << "Using decoder: " << codec->name
+              << " (software, threads=" << codecCtx->thread_count << ")"
+              << std::endl;
   }
 
   m_codecCtx = codecCtx;
@@ -915,15 +953,17 @@ bool VideoDecoder::init() {
     return false;
   }
 
-  // Allocate YUV buffer space matching the video dimensions (defer unused 12.4 MB
-  // buffer on 4K+ streams that render via GPU zero-copy/shader or pooled AVFrames).
+  // Allocate YUV buffer space matching the video dimensions (defer unused 12.4
+  // MB buffer on 4K+ streams that render via GPU zero-copy/shader or pooled
+  // AVFrames).
   m_yuvBufferSize = av_image_get_buffer_size(
       AV_PIX_FMT_YUV420P, m_codecCtx->width, m_codecCtx->height, 1);
 
   if (m_codecCtx->width < 2560 && m_codecCtx->height < 1440) {
     m_yuvBuffer = static_cast<uint8_t *>(av_malloc(m_yuvBufferSize));
     if (!m_yuvBuffer) {
-      std::cerr << "Error: Could not allocate memory for YUV buffer" << std::endl;
+      std::cerr << "Error: Could not allocate memory for YUV buffer"
+                << std::endl;
       return false;
     }
 
@@ -1010,11 +1050,11 @@ void VideoDecoder::captureFrameColorMetadata(const AVFrame *frame) {
     } else
 #endif
 #if NAIKAV_HAVE_DOVI_METADATA
-    if (sd->type == AV_FRAME_DATA_DOVI_METADATA) {
+        if (sd->type == AV_FRAME_DATA_DOVI_METADATA) {
       m_lastFrameHasDovi = true;
     } else
 #endif
-    if (sd->type == AV_FRAME_DATA_MASTERING_DISPLAY_METADATA) {
+        if (sd->type == AV_FRAME_DATA_MASTERING_DISPLAY_METADATA) {
       m_lastFrameHasMasteringMetadata = true;
     }
   }
@@ -1028,11 +1068,11 @@ bool VideoDecoder::decodeNextFrame() {
   if (m_flushRequested) {
     if (m_decodedFrame) {
       if (isHardware()) {
-        // Drain hardware decoders before flushing to release surface references.
-        // Only AVERROR_EOF means draining is actually finished: async
-        // hardware wrappers (e.g. QSV) can return EAGAIN transiently while a
-        // decode is still in flight, and treating that as "done" leaves a
-        // buffered frame from before the seek to leak through later, landing
+        // Drain hardware decoders before flushing to release surface
+        // references. Only AVERROR_EOF means draining is actually finished:
+        // async hardware wrappers (e.g. QSV) can return EAGAIN transiently
+        // while a decode is still in flight, and treating that as "done" leaves
+        // a buffered frame from before the seek to leak through later, landing
         // a catch-up on the wrong target. Retry EAGAIN briefly; give up on a
         // real error so a genuinely broken decoder can't hang the seek.
         avcodec_send_packet(m_codecCtx, nullptr);
@@ -1070,8 +1110,8 @@ bool VideoDecoder::decodeNextFrame() {
   while (true) {
     // 1. Attempt to receive a decoded frame from the codec's internal buffers
     const auto recvStart = m_profilingEnabled.load(std::memory_order_relaxed)
-        ? std::chrono::steady_clock::now()
-        : std::chrono::steady_clock::time_point{};
+                               ? std::chrono::steady_clock::now()
+                               : std::chrono::steady_clock::time_point{};
     int ret = avcodec_receive_frame(m_codecCtx, m_decodedFrame);
     if (ret >= 0) {
       m_consecutiveEagainCount = 0;
@@ -1082,7 +1122,8 @@ bool VideoDecoder::decodeNextFrame() {
         const auto end = std::chrono::steady_clock::now();
         const auto origin = m_hasDecodeStart ? m_decodeStart : recvStart;
         float us = static_cast<float>(
-            std::chrono::duration_cast<std::chrono::microseconds>(end - origin).count());
+            std::chrono::duration_cast<std::chrono::microseconds>(end - origin)
+                .count());
         m_lastDecodeUs = us;
         m_decodeTimeRing.record(us);
         m_hasDecodeStart = false;
@@ -1092,11 +1133,13 @@ bool VideoDecoder::decodeNextFrame() {
       // Compute the Presentation Timestamp (PTS) in seconds relative to the
       // start of the stream
       if (m_decodedFrame->pts != AV_NOPTS_VALUE) {
-        m_currentFramePts.store(
-            (m_decodedFrame->pts - m_startTime) * av_q2d(m_timeBase), std::memory_order_relaxed);
+        m_currentFramePts.store((m_decodedFrame->pts - m_startTime) *
+                                    av_q2d(m_timeBase),
+                                std::memory_order_relaxed);
       } else if (m_decodedFrame->pkt_dts != AV_NOPTS_VALUE) {
-        m_currentFramePts.store(
-            (m_decodedFrame->pkt_dts - m_startTime) * av_q2d(m_timeBase), std::memory_order_relaxed);
+        m_currentFramePts.store((m_decodedFrame->pkt_dts - m_startTime) *
+                                    av_q2d(m_timeBase),
+                                std::memory_order_relaxed);
       }
       captureFrameColorMetadata(m_decodedFrame);
       return true;
@@ -1136,8 +1179,7 @@ bool VideoDecoder::decodeNextFrame() {
         // Only count EAGAINs where we actually feed the decoder a packet.
         // An empty packet queue (startup, EOF, seek) is not a stuck decoder.
         m_consecutiveEagainCount++;
-        if (m_consecutiveEagainCount > 64 &&
-            isHardware()) {
+        if (m_consecutiveEagainCount > 64 && isHardware()) {
           std::cerr
               << "Hardware decoder " << m_codecCtx->codec->name
               << " stuck (no frames decoded after 64 packets). Recovering..."
@@ -1161,7 +1203,8 @@ bool VideoDecoder::decodeNextFrame() {
       if (prof && m_decodeSubmitRing) {
         const float sendUs = static_cast<float>(
             std::chrono::duration_cast<std::chrono::microseconds>(
-                std::chrono::steady_clock::now() - sendStart).count());
+                std::chrono::steady_clock::now() - sendStart)
+                .count());
         m_lastDecodeSubmitUs = sendUs;
         m_decodeSubmitRing->record(sendUs);
       }
@@ -1312,7 +1355,8 @@ float VideoDecoder::contentLightPeakNits(const AVFrame *frame) {
     if (!sd || sd->type != AV_FRAME_DATA_CONTENT_LIGHT_LEVEL || !sd->data) {
       continue;
     }
-    const auto *meta = reinterpret_cast<const AVContentLightMetadata *>(sd->data);
+    const auto *meta =
+        reinterpret_cast<const AVContentLightMetadata *>(sd->data);
     // MaxCLL is already in nits (unlike the mastering metadata's
     // rationals), and 0 is the encoder's "unknown", not a real peak.
     if (meta->MaxCLL > 0) {
@@ -1377,7 +1421,8 @@ AVFrame *VideoDecoder::allocPooledVideoFrame(AVPixelFormat fmt, int width,
   if (!m_outBufferPool || m_outPoolFmt != fmt || m_outPoolWidth != width ||
       m_outPoolHeight != height) {
     releaseOutBufferPool();
-    m_outBufferPool = av_buffer_pool_init(static_cast<size_t>(bufSize), nullptr);
+    m_outBufferPool =
+        av_buffer_pool_init(static_cast<size_t>(bufSize), nullptr);
     if (!m_outBufferPool) {
       return nullptr;
     }
@@ -1425,13 +1470,12 @@ AVFrame *VideoDecoder::allocPooledVideoFrame(AVPixelFormat fmt, int width,
 // Scaling happens in stage 1, so selecting a lower playback resolution
 // also shrinks the per-pixel tone mapping work rather than adding to it.
 void VideoDecoder::resolveFrameToneMap(
-    const AVFrame *srcFrame,
-    const naikav::video::HdrToneMapSettings &settings,
-    const naikav::video::ColorAdjustSettings &color,
-    ResolvedFrameToneMap &out,
+    const AVFrame *srcFrame, const naikav::video::HdrToneMapSettings &settings,
+    const naikav::video::ColorAdjustSettings &color, ResolvedFrameToneMap &out,
     bool updateDynamicTracker) {
   out.colorAdjust = color;
-  out.dstPeakNits = settings.targetPeakNits > 0.0f ? settings.targetPeakNits : 100.0f;
+  out.dstPeakNits =
+      settings.targetPeakNits > 0.0f ? settings.targetPeakNits : 100.0f;
   out.transfer = hdrTransferOf(srcFrame);
   out.dynamicPeakNits = 0.0f;
 
@@ -1472,15 +1516,14 @@ void VideoDecoder::resolveFrameToneMap(
     m_lastFrameDynamicPeak = dynamicPeak;
   }
   out.dynamicPeakNits = dynamicPeak;
-  out.srcPeakNits = selectSourcePeakNits(settings.sourcePeakNits,
-                                         masteringNits, contentLightNits,
-                                         dynamicPeak);
+  out.srcPeakNits = selectSourcePeakNits(settings.sourcePeakNits, masteringNits,
+                                         contentLightNits, dynamicPeak);
 }
 
-bool VideoDecoder::toneMapFrame(const AVFrame *srcFrame, int targetW,
-                                int targetH,
-                                const naikav::video::HdrToneMapSettings &settings,
-                                const naikav::video::ColorAdjustSettings &color) {
+bool VideoDecoder::toneMapFrame(
+    const AVFrame *srcFrame, int targetW, int targetH,
+    const naikav::video::HdrToneMapSettings &settings,
+    const naikav::video::ColorAdjustSettings &color) {
   if (!srcFrame || targetW <= 0 || targetH <= 0) {
     return false;
   }
@@ -1497,8 +1540,7 @@ bool VideoDecoder::toneMapFrame(const AVFrame *srcFrame, int targetW,
   // second pass over the frame -- see ToneMapper::configure(). The guard
   // inside configure() means passing it every frame costs a comparison,
   // not a rebuild.
-  if (!m_toneMapper.configure(transfer, srcPeak, resolved.dstPeakNits,
-                              color)) {
+  if (!m_toneMapper.configure(transfer, srcPeak, resolved.dstPeakNits, color)) {
     return false;
   }
 
@@ -1506,8 +1548,9 @@ bool VideoDecoder::toneMapFrame(const AVFrame *srcFrame, int targetW,
       m_preferRgba32 ? AV_PIX_FMT_RGBA : AV_PIX_FMT_RGB24;
 
   // Fast fused 10-bit 4:2:0 (P010LE / YUV420P10LE) -> RGB24/RGBA32 path:
-  // eliminates the intermediate 4K RGB48 allocation (~50 MB) and single-threaded
-  // swscale unpack pass (major win on both Windows and Raspberry Pi 5).
+  // eliminates the intermediate 4K RGB48 allocation (~50 MB) and
+  // single-threaded swscale unpack pass (major win on both Windows and
+  // Raspberry Pi 5).
   const AVPixelFormat srcPixFmt = static_cast<AVPixelFormat>(srcFrame->format);
   if ((srcPixFmt == AV_PIX_FMT_P010LE || srcPixFmt == AV_PIX_FMT_YUV420P10LE) &&
       (srcFrame->colorspace == AVCOL_SPC_BT2020_NCL ||
@@ -1524,9 +1567,10 @@ bool VideoDecoder::toneMapFrame(const AVFrame *srcFrame, int targetW,
     outFrame->color_primaries = AVCOL_PRI_BT709;
     outFrame->color_trc = AVCOL_TRC_BT709;
 
-    const auto yuvFmt = (srcPixFmt == AV_PIX_FMT_P010LE)
-                            ? naikav::video::ToneMapper::Yuv10Format::P010LE
-                            : naikav::video::ToneMapper::Yuv10Format::YUV420P10LE;
+    const auto yuvFmt =
+        (srcPixFmt == AV_PIX_FMT_P010LE)
+            ? naikav::video::ToneMapper::Yuv10Format::P010LE
+            : naikav::video::ToneMapper::Yuv10Format::YUV420P10LE;
     m_toneMapper.processYuv10(
         yuvFmt, srcFrame->data[0], srcFrame->linesize[0], srcFrame->data[1],
         srcFrame->linesize[1], srcFrame->data[2], srcFrame->linesize[2],
@@ -1682,14 +1726,14 @@ bool VideoDecoder::toneMapFrame(const AVFrame *srcFrame, int targetW,
     const int *invTable = sws_getCoefficients(SWS_CS_BT2020);
     const int *table = sws_getCoefficients(SWS_CS_ITU709);
     int srcRange = (unpackSrc->color_range == AVCOL_RANGE_JPEG) ? 1 : 0;
-    int dstRange = 1;  // RGB output is always full range
+    int dstRange = 1; // RGB output is always full range
     int brightness = 0, contrast = 1 << 16, saturation = 1 << 16;
-    sws_setColorspaceDetails(m_hdrToRgbCtx, invTable, srcRange, table,
-                             dstRange, brightness, contrast, saturation);
+    sws_setColorspaceDetails(m_hdrToRgbCtx, invTable, srcRange, table, dstRange,
+                             brightness, contrast, saturation);
   }
-  const int scaled =
-      sws_scale(m_hdrToRgbCtx, unpackSrc->data, unpackSrc->linesize, 0,
-                unpackSrc->height, m_hdrRgbFrame->data, m_hdrRgbFrame->linesize);
+  const int scaled = sws_scale(m_hdrToRgbCtx, unpackSrc->data,
+                               unpackSrc->linesize, 0, unpackSrc->height,
+                               m_hdrRgbFrame->data, m_hdrRgbFrame->linesize);
   av_frame_free(&taggedSrc);
   if (scaled < 0) {
     std::cerr << "Error: HDR unpack to RGB48 failed: " << scaled << std::endl;
@@ -1756,7 +1800,7 @@ static int swsColorspaceFor(const AVFrame *frame) {
                                                           : SWS_CS_SMPTE170M;
   }
 }
-#endif  // !NAIKAV_HAVE_SWS_THREADED
+#endif // !NAIKAV_HAVE_SWS_THREADED
 
 // Picture-adjustment path for frames the tone mapper does not handle:
 // SDR sources, and HDR ones with tone mapping switched off. Runs instead
@@ -1804,7 +1848,7 @@ bool VideoDecoder::colorAdjustFrame(
                 << std::endl;
       return false;
     }
-    m_colorRgbCtx->threads = 0;  // one thread per core
+    m_colorRgbCtx->threads = 0; // one thread per core
   }
 
   // Kernel by direction, the same three cases and the same reasoning as
@@ -1848,14 +1892,14 @@ bool VideoDecoder::colorAdjustFrame(
     const int *invTable = sws_getCoefficients(swsColorspaceFor(srcFrame));
     const int *table = sws_getCoefficients(SWS_CS_ITU709);
     const int srcRange = (srcFrame->color_range == AVCOL_RANGE_JPEG) ? 1 : 0;
-    const int dstRange = 1;  // RGB output is always full range
+    const int dstRange = 1; // RGB output is always full range
     // Neutral brightness/contrast/saturation on purpose. swscale has
     // knobs of the same name, but they act on the YUV values with no
     // defined colour model behind them; the adjustment this path exists
     // for is applied afterwards, in encoded RGB, where it means the same
     // thing as it does on the HDR path.
-    sws_setColorspaceDetails(m_colorRgbCtx, invTable, srcRange, table,
-                             dstRange, 0, 1 << 16, 1 << 16);
+    sws_setColorspaceDetails(m_colorRgbCtx, invTable, srcRange, table, dstRange,
+                             0, 1 << 16, 1 << 16);
   }
 #endif
 
@@ -1890,9 +1934,10 @@ bool VideoDecoder::colorAdjustFrame(
   if (srcFrame->colorspace == AVCOL_SPC_UNSPECIFIED) {
     taggedSrc = av_frame_alloc();
     if (taggedSrc && av_frame_ref(taggedSrc, srcFrame) >= 0) {
-      taggedSrc->colorspace = (srcFrame->width >= 1280 || srcFrame->height >= 720)
-                                  ? AVCOL_SPC_BT709
-                                  : AVCOL_SPC_SMPTE170M;
+      taggedSrc->colorspace =
+          (srcFrame->width >= 1280 || srcFrame->height >= 720)
+              ? AVCOL_SPC_BT709
+              : AVCOL_SPC_SMPTE170M;
       convertSrc = taggedSrc;
     } else if (taggedSrc) {
       av_frame_free(&taggedSrc);
@@ -1927,26 +1972,30 @@ bool VideoDecoder::colorAdjustFrame(
   return true;
 }
 
-bool VideoDecoder::convertFrame(ResolutionOption option,
-                                const naikav::video::HdrToneMapSettings& toneMap,
-                                int displayWidth, int displayHeight,
-                                const naikav::video::ColorAdjustSettings& colorAdjust) {
+bool VideoDecoder::convertFrame(
+    ResolutionOption option, const naikav::video::HdrToneMapSettings &toneMap,
+    int displayWidth, int displayHeight,
+    const naikav::video::ColorAdjustSettings &colorAdjust) {
   struct ConvertTimeTracker {
-      std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
-      MetricRing<256>& ring;
-      std::atomic<float>& lastUs;
-      bool enabled;
-      ConvertTimeTracker(MetricRing<256>& r, std::atomic<float>& last, bool e)
-          : ring(r), lastUs(last), enabled(e) {}
-      ~ConvertTimeTracker() {
-          auto end = std::chrono::steady_clock::now();
-          float us = static_cast<float>(std::chrono::duration_cast<std::chrono::microseconds>(end - start).count());
-          lastUs.store(us, std::memory_order_relaxed);
-          if (enabled) {
-              ring.record(us);
-          }
+    std::chrono::steady_clock::time_point start =
+        std::chrono::steady_clock::now();
+    MetricRing<256> &ring;
+    std::atomic<float> &lastUs;
+    bool enabled;
+    ConvertTimeTracker(MetricRing<256> &r, std::atomic<float> &last, bool e)
+        : ring(r), lastUs(last), enabled(e) {}
+    ~ConvertTimeTracker() {
+      auto end = std::chrono::steady_clock::now();
+      float us = static_cast<float>(
+          std::chrono::duration_cast<std::chrono::microseconds>(end - start)
+              .count());
+      lastUs.store(us, std::memory_order_relaxed);
+      if (enabled) {
+        ring.record(us);
       }
-  } tracker_guard(m_convertTimeRing, m_lastConvertUs, m_profilingEnabled.load(std::memory_order_relaxed));
+    }
+  } tracker_guard(m_convertTimeRing, m_lastConvertUs,
+                  m_profilingEnabled.load(std::memory_order_relaxed));
 
   if (!m_codecCtx || !m_decodedFrame || m_decodedFrame->width <= 0 ||
       m_decodedFrame->height <= 0) {
@@ -1975,8 +2024,7 @@ bool VideoDecoder::convertFrame(ResolutionOption option,
 #ifdef _WIN32
   // GPU-resident zero-copy path for D3D11VA hardware frames: skip
   // av_hwframe_transfer_data() completely and keep the ID3D11Texture2D in VRAM.
-  if (m_gpuZeroCopyEnabled &&
-      m_decodedFrame->format == AV_PIX_FMT_D3D11 &&
+  if (m_gpuZeroCopyEnabled && m_decodedFrame->format == AV_PIX_FMT_D3D11 &&
       m_decodedFrame->data[0]) {
     av_frame_unref(m_yuvFrame);
     if (av_frame_ref(m_yuvFrame, m_decodedFrame) < 0) {
@@ -2000,8 +2048,7 @@ bool VideoDecoder::convertFrame(ResolutionOption option,
   // VaapiEglProcessor to import via DRM_PRIME / EGL_LINUX_DMA_BUF_EXT.
   // Note: Intel iHD uses sequential 0-based VASurfaceIDs, so data[3] may be 0
   // (nullptr) for a valid surface; check hw_frames_ctx and != 0xFFFFFFFFu.
-  if (m_gpuZeroCopyEnabled &&
-      m_decodedFrame->format == AV_PIX_FMT_VAAPI &&
+  if (m_gpuZeroCopyEnabled && m_decodedFrame->format == AV_PIX_FMT_VAAPI &&
       m_decodedFrame->hw_frames_ctx &&
       reinterpret_cast<uintptr_t>(m_decodedFrame->data[3]) != 0xFFFFFFFFu) {
     av_frame_unref(m_yuvFrame);
@@ -2057,9 +2104,10 @@ bool VideoDecoder::convertFrame(ResolutionOption option,
 
   // GPU-shader passthrough for CPU planar/semi-planar frames:
   // 1) Any HDR or color-adjusted YUV/10-bit frame (e.g. libdav1d AV1 HDR)
-  // 2) Un-tone-mapped 10-bit YUV420P10LE (or P010LE when SDL native P010 is absent,
-  //    e.g. Dolby Vision software decode with unspecified transfer), eliminating
-  //    the ~24 ms CPU sws_scale_frame 10-bit->8-bit conversion.
+  // 2) Un-tone-mapped 10-bit YUV420P10LE (or P010LE when SDL native P010 is
+  // absent,
+  //    e.g. Dolby Vision software decode with unspecified transfer),
+  //    eliminating the ~24 ms CPU sws_scale_frame 10-bit->8-bit conversion.
   const AVPixelFormat cpuFmt = static_cast<AVPixelFormat>(srcFrame->format);
   const bool gpuShader10BitPassthrough =
       (cpuFmt == AV_PIX_FMT_YUV420P10LE) ||
@@ -2091,13 +2139,13 @@ bool VideoDecoder::convertFrame(ResolutionOption option,
     return true;
   }
 
-  bool useNative = isTargetOriginal && !wantsToneMap && !wantsColorAdjust &&
-                   (srcFrame->format == AV_PIX_FMT_YUV420P ||
-                    srcFrame->format == AV_PIX_FMT_YUVJ420P ||
-                    srcFrame->format == AV_PIX_FMT_NV12 ||
-                    srcFrame->format == AV_PIX_FMT_NV21 ||
-                    (m_nativeP010Supported &&
-                     srcFrame->format == AV_PIX_FMT_P010LE));
+  bool useNative =
+      isTargetOriginal && !wantsToneMap && !wantsColorAdjust &&
+      (srcFrame->format == AV_PIX_FMT_YUV420P ||
+       srcFrame->format == AV_PIX_FMT_YUVJ420P ||
+       srcFrame->format == AV_PIX_FMT_NV12 ||
+       srcFrame->format == AV_PIX_FMT_NV21 ||
+       (m_nativeP010Supported && srcFrame->format == AV_PIX_FMT_P010LE));
 
   if (wantsToneMap) {
     // Tone mapping is the most expensive stage left in the pipeline and
@@ -2256,8 +2304,7 @@ bool VideoDecoder::convertFrame(ResolutionOption option,
   if (srcFrame->width != m_allocatedWidth ||
       srcFrame->height != m_allocatedHeight ||
       srcFrame->format != m_allocatedFormat ||
-      targetW != m_allocatedTargetWidth ||
-      targetH != m_allocatedTargetHeight ||
+      targetW != m_allocatedTargetWidth || targetH != m_allocatedTargetHeight ||
       !m_swsCtx) {
 #if NAIKAV_HAVE_SWS_THREADED
     SwsContext *newSwsCtx = sws_alloc_context();
@@ -2272,11 +2319,10 @@ bool VideoDecoder::convertFrame(ResolutionOption option,
       }
     }
 #else
-    SwsContext *newSwsCtx =
-        sws_getContext(srcFrame->width, srcFrame->height,
-                       static_cast<AVPixelFormat>(srcFrame->format),
-                       targetW, targetH, AV_PIX_FMT_YUV420P,
-                       SWS_BICUBIC, nullptr, nullptr, nullptr);
+    SwsContext *newSwsCtx = sws_getContext(
+        srcFrame->width, srcFrame->height,
+        static_cast<AVPixelFormat>(srcFrame->format), targetW, targetH,
+        AV_PIX_FMT_YUV420P, SWS_BICUBIC, nullptr, nullptr, nullptr);
 #endif
     if (!newSwsCtx) {
       std::cerr << "Error: Could not allocate scaling context" << std::endl;
@@ -2301,9 +2347,11 @@ bool VideoDecoder::convertFrame(ResolutionOption option,
     m_allocatedTargetHeight = targetH;
   }
 
-  m_yuvBufferSize = av_image_get_buffer_size(AV_PIX_FMT_YUV420P, targetW, targetH, 1);
+  m_yuvBufferSize =
+      av_image_get_buffer_size(AV_PIX_FMT_YUV420P, targetW, targetH, 1);
 
-  AVFrame *scaledFrame = allocPooledVideoFrame(AV_PIX_FMT_YUV420P, targetW, targetH);
+  AVFrame *scaledFrame =
+      allocPooledVideoFrame(AV_PIX_FMT_YUV420P, targetW, targetH);
   if (!scaledFrame) {
     if (tempCpuFrame) {
       av_frame_free(&tempCpuFrame);
@@ -2399,7 +2447,8 @@ bool VideoDecoder::recoverHardwareDecoder() {
       return true;
     }
   }
-  g_disableHardwareDecoders = true; // Permanently disable hardware decoders for session to prevent driver loops
+  g_disableHardwareDecoders = true; // Permanently disable hardware decoders for
+                                    // session to prevent driver loops
   return fallbackToSoftware();
 }
 
@@ -2415,7 +2464,8 @@ bool VideoDecoder::reopenHardwareDecoder() {
   if (!codec)
     return false;
 
-  // Free the old context first to ensure complete teardown of old threads and buffers
+  // Free the old context first to ensure complete teardown of old threads and
+  // buffers
   avcodec_free_context(&m_codecCtx);
   if (m_decodedFrame) {
     av_frame_unref(m_decodedFrame);
@@ -2454,8 +2504,10 @@ bool VideoDecoder::reopenHardwareDecoder() {
 }
 
 bool VideoDecoder::fallbackToSoftware() {
-  // Use m_codecParams->codec_id as fallback source in case m_codecCtx was already freed by reopenHardwareDecoder
-  AVCodecID codecId = m_codecParams ? m_codecParams->codec_id : AV_CODEC_ID_H264;
+  // Use m_codecParams->codec_id as fallback source in case m_codecCtx was
+  // already freed by reopenHardwareDecoder
+  AVCodecID codecId =
+      m_codecParams ? m_codecParams->codec_id : AV_CODEC_ID_H264;
 
   if (m_codecCtx) {
     avcodec_free_context(&m_codecCtx);
@@ -2506,7 +2558,8 @@ bool VideoDecoder::fallbackToSoftware() {
                 std::to_string(m_dav1dMaxFrameDelay).c_str(), 0);
   }
 
-  if (avcodec_open2(softwareCtx, softwareCodec, fbOpts ? &fbOpts : nullptr) < 0) {
+  if (avcodec_open2(softwareCtx, softwareCodec, fbOpts ? &fbOpts : nullptr) <
+      0) {
     av_dict_free(&fbOpts);
     avcodec_free_context(&softwareCtx);
     std::cerr << "Error: Failed to open software decoder during fallback."
@@ -2562,11 +2615,16 @@ ColorPipelineInfo VideoDecoder::getColorInfo() const {
       pixFmt = static_cast<AVPixelFormat>(m_codecParams->format);
     }
     if (m_hasLastFrameColorInfo) {
-      if (m_lastFrameColorspace != AVCOL_SPC_UNSPECIFIED) cs = m_lastFrameColorspace;
-      if (m_lastFrameColorPrimaries != AVCOL_PRI_UNSPECIFIED) cp = m_lastFrameColorPrimaries;
-      if (m_lastFrameColorTrc != AVCOL_TRC_UNSPECIFIED) trc = m_lastFrameColorTrc;
-      if (m_lastFrameColorRange != AVCOL_RANGE_UNSPECIFIED) cr = m_lastFrameColorRange;
-      if (m_lastFramePixelFormat != AV_PIX_FMT_NONE) pixFmt = m_lastFramePixelFormat;
+      if (m_lastFrameColorspace != AVCOL_SPC_UNSPECIFIED)
+        cs = m_lastFrameColorspace;
+      if (m_lastFrameColorPrimaries != AVCOL_PRI_UNSPECIFIED)
+        cp = m_lastFrameColorPrimaries;
+      if (m_lastFrameColorTrc != AVCOL_TRC_UNSPECIFIED)
+        trc = m_lastFrameColorTrc;
+      if (m_lastFrameColorRange != AVCOL_RANGE_UNSPECIFIED)
+        cr = m_lastFrameColorRange;
+      if (m_lastFramePixelFormat != AV_PIX_FMT_NONE)
+        pixFmt = m_lastFramePixelFormat;
     }
   }
 
@@ -2576,11 +2634,13 @@ ColorPipelineInfo VideoDecoder::getColorInfo() const {
 
   // 1. Color Space
   const char *csName = av_color_space_name(cs);
-  info.colorSpace = (csName && cs != AVCOL_SPC_UNSPECIFIED) ? csName : "Unspecified";
+  info.colorSpace =
+      (csName && cs != AVCOL_SPC_UNSPECIFIED) ? csName : "Unspecified";
 
   // 2. Color Primaries
   const char *cpName = av_color_primaries_name(cp);
-  info.colorPrimaries = (cpName && cp != AVCOL_PRI_UNSPECIFIED) ? cpName : "Unspecified";
+  info.colorPrimaries =
+      (cpName && cp != AVCOL_PRI_UNSPECIFIED) ? cpName : "Unspecified";
 
   // 3. Transfer Characteristic
   const char *trcName = av_color_transfer_name(trc);
@@ -2662,13 +2722,13 @@ ColorPipelineInfo VideoDecoder::getColorInfo() const {
       } else
 #endif
 #if NAIKAV_HAVE_DOVI_METADATA
-      if (sd->type == AV_FRAME_DATA_DOVI_METADATA) {
+          if (sd->type == AV_FRAME_DATA_DOVI_METADATA) {
         info.isHDR = true;
         info.hdrType = "Dolby Vision";
       } else
 #endif
-      if (sd->type == AV_FRAME_DATA_MASTERING_DISPLAY_METADATA &&
-                 !info.isHDR) {
+          if (sd->type == AV_FRAME_DATA_MASTERING_DISPLAY_METADATA &&
+              !info.isHDR) {
         info.isHDR = true;
         info.hdrType = "HDR10";
       }
