@@ -35,7 +35,6 @@ Ensure that you have read our CONTRIBUTING.md before submitting this pull reques
 - [ ] **Windows (MSVC)**
 - [ ] **Windows (MinGW/Clang)**
 - [ ] **Linux (GCC/Clang)**
-- [ ] **macOS (Apple Clang)**
 - [ ] **Raspberry Pi (Linux arm64)**
 
 ### 2. Manual Verification

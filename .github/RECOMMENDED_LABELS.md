@@ -25,7 +25,6 @@ Since NaikAVPlayer is a native media engine, platform-specific bugs and compilat
 | :--- | :---: | :--- |
 | `platform:windows` | `#1d76db` | Specific to Windows OS (MSVC, MinGW, D3D11VA, DXVA2) |
 | `platform:linux` | `#fef2c0` | Specific to Linux OS (GCC, GTK3, VAAPI, V4L2M2M) |
-| `platform:macos` | `#e4e669` | Specific to macOS OS (Apple Clang, Metal, AVFoundation) |
 | `platform:rpi` | `#d81b60` | Specific to Raspberry Pi single-board builds |
 
 ---

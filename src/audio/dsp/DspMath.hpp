@@ -491,12 +491,4 @@ private:
     std::vector<float> m_buf;
 };
 
-// True when every value is finite. Used to reject a parameter that would
-// poison an IIR filter's feedback state permanently -- NaN propagates
-// through y[n-1]/y[n-2] forever, so a filter that once sees one never
-// recovers without an explicit reset.
-inline bool isFinitePositive(double v) {
-    return std::isfinite(v) && v > 0.0;
-}
-
 } // namespace naikav::dsp

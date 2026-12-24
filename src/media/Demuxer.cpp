@@ -1,5 +1,6 @@
 #include "media/Demuxer.hpp"
 #include "core/FFmpegCompat.hpp"
+#include "core/LocalPathGuard.hpp"
 #include <cstdio>
 #include <iostream>
 #include <chrono>
@@ -7,6 +8,7 @@
 #include <limits>
 #include <cstdint>
 #include <cstring>
+#include <vector>
 
 namespace {
 // Upper bound on how long the read loop will ever wait for room in a packet
@@ -15,8 +17,156 @@ namespace {
 // with real-time content well within this window), but guarantees the
 // single demuxer thread -- which feeds both streams -- can never be stuck
 // indefinitely regardless of what stalls the consumer on the other end.
+// Upper bound on how long the read loop will ever wait for room in a packet
+// queue before giving up and dropping the oldest entry instead. Generous
+// enough that it never engages under normal backpressure (decode keeps up
+// with real-time content well within this window), but guarantees the
+// single demuxer thread -- which feeds both streams -- can never be stuck
+// indefinitely regardless of what stalls the consumer on the other end.
 constexpr std::chrono::milliseconds kQueuePushTimeout{500};
+constexpr std::chrono::milliseconds kVideoQueuePushTimeout{2500};
+
+inline uint32_t readBe32(const uint8_t* p) {
+    return (static_cast<uint32_t>(p[0]) << 24) |
+           (static_cast<uint32_t>(p[1]) << 16) |
+           (static_cast<uint32_t>(p[2]) << 8) |
+           static_cast<uint32_t>(p[3]);
+}
+
+inline uint16_t readBe16(const uint8_t* p) {
+    return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8) |
+                                 static_cast<uint16_t>(p[1]));
+}
+
+void parseHevcPrefixSeiNal(const uint8_t* nalBody, size_t len,
+                           float& masteringNits, float& contentLightNits) {
+    if (len < 3) {
+        return;
+    }
+    // HEVC NAL header is 2 bytes; type 39 is PREFIX_SEI_NUT.
+    const uint8_t nalType = (nalBody[0] >> 1) & 0x3F;
+    if (nalType != 39) {
+        return;
+    }
+    // Strip RBSP emulation-prevention bytes (00 00 03 -> 00 00).
+    std::vector<uint8_t> rbsp;
+    rbsp.reserve(len - 2);
+    size_t i = 2;
+    while (i < len) {
+        if (i + 2 < len && nalBody[i] == 0x00 && nalBody[i + 1] == 0x00 && nalBody[i + 2] == 0x03) {
+            rbsp.push_back(0x00);
+            rbsp.push_back(0x00);
+            i += 3;
+        } else {
+            rbsp.push_back(nalBody[i]);
+            ++i;
+        }
+    }
+    size_t pos = 0;
+    while (pos < rbsp.size()) {
+        if (rbsp[pos] == 0x80 && pos + 1 == rbsp.size()) {
+            break; // rbsp_trailing_bits
+        }
+        uint32_t payloadType = 0;
+        while (pos < rbsp.size() && rbsp[pos] == 0xFF) {
+            payloadType += 255;
+            ++pos;
+        }
+        if (pos >= rbsp.size()) break;
+        payloadType += rbsp[pos++];
+
+        uint32_t payloadSize = 0;
+        while (pos < rbsp.size() && rbsp[pos] == 0xFF) {
+            payloadSize += 255;
+            ++pos;
+        }
+        if (pos >= rbsp.size()) break;
+        payloadSize += rbsp[pos++];
+
+        if (pos + payloadSize > rbsp.size()) {
+            break;
+        }
+        if (payloadType == 137 && payloadSize >= 24 && masteringNits <= 0.0f) {
+            const uint32_t maxLum = readBe32(&rbsp[pos + 16]);
+            if (maxLum > 0) {
+                masteringNits = static_cast<float>(static_cast<double>(maxLum) / 10000.0);
+            }
+        } else if (payloadType == 144 && payloadSize >= 4 && contentLightNits <= 0.0f) {
+            const uint16_t maxCll = readBe16(&rbsp[pos]);
+            if (maxCll > 0) {
+                contentLightNits = static_cast<float>(maxCll);
+            }
+        }
+        pos += payloadSize;
+    }
+}
+
+void scanHevcPacketForHdrSei(const uint8_t* data, size_t size, int hvccNalLenSize,
+                              float& masteringNits, float& contentLightNits) {
+    if (!data || size < 4) {
+        return;
+    }
+    if (hvccNalLenSize >= 1 && hvccNalLenSize <= 4) {
+        size_t pos = 0;
+        while (pos + static_cast<size_t>(hvccNalLenSize) <= size) {
+            size_t nalLen = 0;
+            for (int b = 0; b < hvccNalLenSize; ++b) {
+                nalLen = (nalLen << 8) | data[pos + b];
+            }
+            pos += static_cast<size_t>(hvccNalLenSize);
+            if (nalLen == 0 || pos + nalLen > size) {
+                break;
+            }
+            parseHevcPrefixSeiNal(data + pos, nalLen, masteringNits, contentLightNits);
+            pos += nalLen;
+        }
+        return;
+    }
+    // Annex-B start codes
+    size_t pos = 0;
+    while (pos + 3 <= size) {
+        size_t scLen = 0;
+        if (data[pos] == 0 && data[pos + 1] == 0 && data[pos + 2] == 1) {
+            scLen = 3;
+        } else if (pos + 4 <= size && data[pos] == 0 && data[pos + 1] == 0 &&
+                   data[pos + 2] == 0 && data[pos + 3] == 1) {
+            scLen = 4;
+        }
+        if (scLen == 0) {
+            ++pos;
+            continue;
+        }
+        const size_t nalStart = pos + scLen;
+        size_t next = nalStart;
+        while (next + 3 <= size) {
+            if (data[next] == 0 && data[next + 1] == 0 &&
+                (data[next + 2] == 1 || (next + 3 < size && data[next + 2] == 0 && data[next + 3] == 1))) {
+                break;
+            }
+            ++next;
+        }
+        if (next + 3 > size) {
+            next = size;
+        }
+        if (next > nalStart) {
+            parseHevcPrefixSeiNal(data + nalStart, next - nalStart, masteringNits, contentLightNits);
+        }
+        pos = next;
+    }
+}
 } // namespace
+
+bool Demuxer::extractHevcHdrSeiFromPacket(const uint8_t* data, size_t size,
+                                          int hvccNalLenSize,
+                                          float& outMasteringNits,
+                                          float& outContentLightNits) {
+    const float prevMd = outMasteringNits;
+    const float prevCl = outContentLightNits;
+    scanHevcPacketForHdrSei(data, size, hvccNalLenSize,
+                            outMasteringNits, outContentLightNits);
+    return (outMasteringNits > 0.0f && outMasteringNits != prevMd) ||
+           (outContentLightNits > 0.0f && outContentLightNits != prevCl);
+}
 
 Demuxer::Demuxer(const std::string& filename, 
                  ThreadSafeQueue<AVPacket*>& videoQueue, 
@@ -102,31 +252,98 @@ void Demuxer::probeHdrMetadata() {
     }
 #endif
 
+    // Fast zero-decode pass first: inspect packet side-data and (for HEVC)
+    // PREFIX_SEI payloads directly without opening a CPU software decoder.
+    const bool isHevc = (m_videoCodecParams->codec_id == AV_CODEC_ID_HEVC);
+    int hvccNalLenSize = 0;
+    if (isHevc && m_videoCodecParams->extradata &&
+        m_videoCodecParams->extradata_size >= 23 &&
+        m_videoCodecParams->extradata[0] == 1) {
+        hvccNalLenSize = (m_videoCodecParams->extradata[21] & 3) + 1;
+    }
+
+    AVPacket* pkt = av_packet_alloc();
+    constexpr int kFastProbePackets = 12;
+    int fastPacketsRead = 0;
+    while (pkt && fastPacketsRead < kFastProbePackets &&
+           av_read_frame(m_formatCtx, pkt) >= 0) {
+        if (pkt->stream_index != m_videoStreamIdx) {
+            av_packet_unref(pkt);
+            continue;
+        }
+        fastPacketsRead++;
+        size_t sdSize = 0;
+        if (const uint8_t* mdRaw = av_packet_get_side_data(
+                pkt, AV_PKT_DATA_MASTERING_DISPLAY_METADATA, &sdSize)) {
+            if (sdSize >= sizeof(AVMasteringDisplayMetadata)) {
+                const auto* md = reinterpret_cast<const AVMasteringDisplayMetadata*>(mdRaw);
+                if (md->has_luminance && md->max_luminance.den != 0) {
+                    const double nits = av_q2d(md->max_luminance);
+                    if (nits > 0.0) m_probedMasteringNits = static_cast<float>(nits);
+                }
+            }
+        }
+        if (const uint8_t* clRaw = av_packet_get_side_data(
+                pkt, AV_PKT_DATA_CONTENT_LIGHT_LEVEL, &sdSize)) {
+            if (sdSize >= sizeof(AVContentLightMetadata)) {
+                const auto* cl = reinterpret_cast<const AVContentLightMetadata*>(clRaw);
+                if (cl->MaxCLL > 0) m_probedContentLightNits = static_cast<float>(cl->MaxCLL);
+            }
+        }
+        if (isHevc) {
+            extractHevcHdrSeiFromPacket(pkt->data, static_cast<size_t>(pkt->size),
+                                        hvccNalLenSize, m_probedMasteringNits,
+                                        m_probedContentLightNits);
+        }
+        av_packet_unref(pkt);
+        if (m_probedMasteringNits > 0.0f && m_probedContentLightNits > 0.0f) {
+            break;
+        }
+        if (isHevc && (m_probedMasteringNits > 0.0f || m_probedContentLightNits > 0.0f)) {
+            break;
+        }
+    }
+
+    if (m_probedMasteringNits > 0.0f || m_probedContentLightNits > 0.0f) {
+        if (pkt) av_packet_free(&pkt);
+        av_seek_frame(m_formatCtx, -1, 0, AVSEEK_FLAG_BACKWARD);
+        std::cout << "Probed HDR metadata from bitstream: mastering peak "
+                  << m_probedMasteringNits << " nits, MaxCLL "
+                  << m_probedContentLightNits << " nits" << std::endl;
+        return;
+    }
+
+    // Fallback: rewind and perform lightweight metadata-only decode when SEI wasn't in HEVC packets.
+    if (fastPacketsRead > 0) {
+        av_seek_frame(m_formatCtx, -1, 0, AVSEEK_FLAG_BACKWARD);
+    }
+
     const AVCodec* swCodec = avcodec_find_decoder(m_videoCodecParams->codec_id);
     if (!swCodec) {
+        if (pkt) av_packet_free(&pkt);
         return;
     }
     AVCodecContext* ctx = avcodec_alloc_context3(swCodec);
     if (!ctx) {
+        if (pkt) av_packet_free(&pkt);
         return;
     }
     if (avcodec_parameters_to_context(ctx, m_videoCodecParams) < 0) {
+        if (pkt) av_packet_free(&pkt);
         avcodec_free_context(&ctx);
         return;
     }
-    // One thread and no deep buffering: this wants the first frame out as
-    // cheaply as possible, not throughput.
-    ctx->thread_count = 1;
+    ctx->thread_count = 0;
+    ctx->skip_idct = AVDISCARD_ALL;
+    ctx->skip_loop_filter = AVDISCARD_ALL;
     if (avcodec_open2(ctx, swCodec, nullptr) < 0) {
+        if (pkt) av_packet_free(&pkt);
         avcodec_free_context(&ctx);
         return;
     }
 
-    AVPacket* pkt = av_packet_alloc();
     AVFrame* frame = av_frame_alloc();
-    // Bounded so a stream that never yields a decodable frame cannot turn
-    // opening a file into an unbounded scan.
-    constexpr int kMaxProbePackets = 48;
+    constexpr int kMaxProbePackets = 24;
     int packetsRead = 0;
     bool done = false;
 
@@ -181,9 +398,16 @@ void Demuxer::probeHdrMetadata() {
 bool Demuxer::open() {
     m_lastError.clear();
 
-    // Open video file with protocol whitelist restrictions (local file and pipe only)
+    if (!naikav::core::isLocalMediaPathAllowed(m_filename)) {
+        m_lastError = "network, UNC, and pipe media paths are disabled (offline-only mode)";
+        std::cerr << "Error: Rejected non-local media path '" << m_filename
+                  << "': " << m_lastError << std::endl;
+        return false;
+    }
+
+    // Open local media file only (strictly disable network and pipe protocols)
     AVDictionary* options = nullptr;
-    av_dict_set(&options, "protocol_whitelist", "file,pipe", 0);
+    av_dict_set(&options, "protocol_whitelist", "file", 0);
     
     int ret = avformat_open_input(&m_formatCtx, m_filename.c_str(), nullptr, &options);
     av_dict_free(&options);
@@ -222,7 +446,7 @@ bool Demuxer::open() {
 
     for (unsigned int i = 0; i < m_formatCtx->nb_streams; i++) {
         AVCodecParameters* codecParams = m_formatCtx->streams[i]->codecpar;
-        if (codecParams->codec_type == AVMEDIA_TYPE_VIDEO &&
+        if (!m_audioOnly && codecParams->codec_type == AVMEDIA_TYPE_VIDEO &&
             !(m_formatCtx->streams[i]->disposition & (AV_DISPOSITION_ATTACHED_PIC | AV_DISPOSITION_TIMED_THUMBNAILS)) &&
             m_videoStreamIdx < 0) {
             m_videoStreamIdx = i;
@@ -369,6 +593,7 @@ bool Demuxer::open() {
 
 bool Demuxer::selectAudioStream(int streamIdx) {
     if (streamIdx < 0) {
+        std::lock_guard<std::mutex> lock(m_audioStreamMutex);
         m_audioStreamIdx.store(-1);
         m_audioCodecParams = nullptr;
         m_audioTimeBase = AVRational{0, 1};
@@ -378,13 +603,17 @@ bool Demuxer::selectAudioStream(int streamIdx) {
     if (!m_formatCtx || streamIdx >= static_cast<int>(m_formatCtx->nb_streams)) {
         return false;
     }
-    if (m_formatCtx->streams[streamIdx]->codecpar->codec_type != AVMEDIA_TYPE_AUDIO) {
+    const AVStream* stream = m_formatCtx->streams[streamIdx];
+    if (stream->codecpar->codec_type != AVMEDIA_TYPE_AUDIO) {
         return false;
     }
+    const AVRational tb = stream->time_base;
+    const int64_t startTime = av_rescale_q(m_startTimeUs, AV_TIME_BASE_Q, tb);
+    std::lock_guard<std::mutex> lock(m_audioStreamMutex);
     m_audioStreamIdx.store(streamIdx);
-    m_audioCodecParams = m_formatCtx->streams[streamIdx]->codecpar;
-    m_audioTimeBase = m_formatCtx->streams[streamIdx]->time_base;
-    m_audioStartTime = av_rescale_q(m_startTimeUs, AV_TIME_BASE_Q, m_audioTimeBase);
+    m_audioCodecParams = stream->codecpar;
+    m_audioTimeBase = tb;
+    m_audioStartTime = startTime;
     return true;
 }
 
@@ -451,7 +680,17 @@ double Demuxer::packetTimeSeconds(const AVPacket* pkt, int streamIdx) const {
     if (streamIdx == m_videoStreamIdx) {
         return (ts - m_videoStartTime) * av_q2d(m_videoTimeBase);
     }
-    return (ts - m_audioStartTime) * av_q2d(m_audioTimeBase);
+    AVRational audioTimeBase;
+    int64_t audioStartTime;
+    {
+        std::lock_guard<std::mutex> lock(m_audioStreamMutex);
+        audioTimeBase = m_audioTimeBase;
+        audioStartTime = m_audioStartTime;
+    }
+    if (audioTimeBase.num <= 0 || audioTimeBase.den <= 0) {
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+    return (ts - audioStartTime) * av_q2d(audioTimeBase);
 }
 
 // Establishes the one origin every stream's timestamps are measured from.
@@ -482,6 +721,7 @@ void Demuxer::computeStartTimes() {
     if (m_videoStreamIdx >= 0) {
         m_videoStartTime = av_rescale_q(m_startTimeUs, AV_TIME_BASE_Q, m_videoTimeBase);
     }
+    std::lock_guard<std::mutex> lock(m_audioStreamMutex);
     if (m_audioStreamIdx.load() >= 0) {
         m_audioStartTime = av_rescale_q(m_startTimeUs, AV_TIME_BASE_Q, m_audioTimeBase);
     }
@@ -518,17 +758,25 @@ void Demuxer::performSeek() {
     m_eof = false;
     
     // Clear queues to drop packets from the old position
-    m_videoQueue.clear([](AVPacket*& pkt) { av_packet_free(&pkt); });
-    m_audioQueue.clear([](AVPacket*& pkt) { av_packet_free(&pkt); });
+    m_videoQueue.clear(naikavFreePacket);
+    m_audioQueue.clear(naikavFreePacket);
     if (m_subtitleQueue) {
-        m_subtitleQueue->clear([](AVPacket*& pkt) { av_packet_free(&pkt); });
+        m_subtitleQueue->clear(naikavFreePacket);
     }
     
     int64_t targetTs;
     int streamIdx = -1;
     
     // Convert target time to the timebase of the selected stream for seeking
-    int audioIdx = m_audioStreamIdx.load();
+    int audioIdx = -1;
+    AVRational audioTimeBase{0, 1};
+    int64_t audioStartTime = 0;
+    {
+        std::lock_guard<std::mutex> audioLock(m_audioStreamMutex);
+        audioIdx = m_audioStreamIdx.load();
+        audioTimeBase = m_audioTimeBase;
+        audioStartTime = m_audioStartTime;
+    }
     if (m_videoStreamIdx >= 0) {
         streamIdx = m_videoStreamIdx;
         // In FFmpeg, stream-specific seek requires the timestamp in stream timebase units
@@ -538,10 +786,10 @@ void Demuxer::performSeek() {
         // file whose streams do not begin at zero lands T - start instead.
         targetTs = static_cast<int64_t>(targetTime / av_q2d(m_videoTimeBase)) +
                    m_videoStartTime;
-    } else if (audioIdx >= 0) {
+    } else if (audioIdx >= 0 && audioTimeBase.num > 0 && audioTimeBase.den > 0) {
         streamIdx = audioIdx;
-        targetTs = static_cast<int64_t>(targetTime / av_q2d(m_audioTimeBase)) +
-                   m_audioStartTime;
+        targetTs = static_cast<int64_t>(targetTime / av_q2d(audioTimeBase)) +
+                   audioStartTime;
     } else {
         targetTs = static_cast<int64_t>(targetTime * AV_TIME_BASE) + m_startTimeUs;
     }
@@ -568,8 +816,6 @@ void Demuxer::threadLoop() {
     while (m_running) {
         if (m_seekRequested) {
             performSeek();
-            // Give a tiny pause to let decoders process the flush signal before we push new packets
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
             continue;
         }
 
@@ -606,7 +852,7 @@ void Demuxer::threadLoop() {
             int currentAudioIdx = m_audioStreamIdx.load();
             int currentSubIdx = m_subtitleStreamIdx.load();
 
-            if (packet->stream_index == m_videoStreamIdx) {
+            if (!m_audioOnly && packet->stream_index == m_videoStreamIdx) {
                 // Bounded wait, not an unconditional block: this is the only
                 // thread that reads either stream, so if the video decode
                 // thread were ever wedged (a hung hardware decoder, a bug
@@ -615,19 +861,19 @@ void Demuxer::threadLoop() {
                 // to recover short of tearing down playback. Past the
                 // timeout, drop the oldest queued packet and keep reading
                 // instead, so the pipeline can never get permanently stuck.
-                if (!m_videoQueue.push_wait_or_drop(packet, kQueuePushTimeout,
-                                                     [](AVPacket*& p) { av_packet_free(&p); })) {
+                if (!m_videoQueue.push_wait_or_drop(packet, kVideoQueuePushTimeout,
+                                                     naikavFreePacket)) {
                     av_packet_free(&packet);
                 }
             } else if (currentAudioIdx >= 0 && packet->stream_index == currentAudioIdx) {
-                // During catch-up the audio device is paused: audio from
-                // before the seek target is useless and would only clog the
-                // queue, so drop it here.
-                bool drop = false;
-                if (cmode != SeekCatchupMode::NONE) {
+                // During catch-up (or while muted/inactive as an external
+                // source) drop unneeded packets instead of blocking or clogging
+                // the shared audio queue.
+                bool drop = m_audioMuted.load(std::memory_order_relaxed);
+                if (!drop && cmode != SeekCatchupMode::NONE) {
                     double ptsSec = packetTimeSeconds(packet, currentAudioIdx);
                     if (!std::isnan(ptsSec) &&
-                        ptsSec < m_catchupTarget.load() - 0.1) {
+                        ptsSec < m_catchupTarget.load() - 0.025) {
                         drop = true;
                     }
                 }
@@ -635,18 +881,18 @@ void Demuxer::threadLoop() {
                 bool pushed = false;
                 if (drop) {
                     pushed = false;
+                } else if (cmode != SeekCatchupMode::NONE) {
+                    // Active video catch-up scan: audio consumer is paused, drop oldest
+                    // so the demuxer does not block video keyframe scanning.
+                    pushed = m_audioQueue.push_drop_oldest(packet, naikavFreePacket);
                 } else if (m_videoStreamIdx < 0) {
                     // Audio-only media: apply full queue backpressure. When paused or queue
                     // is full, wait for the audio consumer without dropping packets.
                     pushed = m_audioQueue.push(packet);
-                } else if (cmode != SeekCatchupMode::NONE) {
-                    // Active video catch-up scan: audio consumer is paused, drop oldest
-                    // so the demuxer does not block video keyframe scanning.
-                    pushed = m_audioQueue.push_drop_oldest(packet, [](AVPacket*& p) { av_packet_free(&p); });
                 } else {
                     // Video with audio in normal playback or pause: bounded-wait backstop.
                     pushed = m_audioQueue.push_wait_or_drop(packet, kQueuePushTimeout,
-                                                             [](AVPacket*& p) { av_packet_free(&p); });
+                                                             naikavFreePacket);
                 }
 
                 if (!pushed) {
@@ -654,7 +900,7 @@ void Demuxer::threadLoop() {
                 }
             } else if (m_subtitleQueue && currentSubIdx >= 0 && packet->stream_index == currentSubIdx) {
                 if (!m_subtitleQueue->push_wait_or_drop(packet, kQueuePushTimeout,
-                                                        [](AVPacket*& p) { av_packet_free(&p); })) {
+                                                        naikavFreePacket)) {
                     av_packet_free(&packet);
                 }
             } else {

@@ -15,16 +15,29 @@ struct PipelineMetrics {
     alignas(64) std::atomic<int> m_subtitlePacketQueueDepth{0};
     alignas(64) std::atomic<int> m_decodedFrameQueueDepth{0};
 
-    // Rings (M4, M5, M6, M7, M9)
+    // Rings (M4, M5, M6, M7, M9, V5 extended)
     MetricRing<256> m_demuxTimePerPacketUs;
+    MetricRing<256> m_decodeSubmitTimeUs;
     MetricRing<256> m_decodeTimePerFrameUs;
+    MetricRing<256> m_frameQueueWaitUs;
     MetricRing<256> m_convertTimeUs;
     MetricRing<256> m_uploadTimeUs;
     MetricRing<256> m_avClockOffsetMs;
     MetricRing<256> m_seekLatencyMs;
 
-    // Counter (M8)
+    // Counter (M8) + mutually exclusive V6 frame-disposition accounting
+    alignas(64) std::atomic<uint64_t> m_nextFrameId{1};
+    alignas(64) std::atomic<uint64_t> m_framesDecodedCount{0};
+    alignas(64) std::atomic<uint64_t> m_framesPresentedCount{0};
     alignas(64) std::atomic<uint64_t> m_framesDroppedCount{0};
+    alignas(64) std::atomic<uint64_t> m_dropReasonLateDecode{0};
+    alignas(64) std::atomic<uint64_t> m_dropReasonRenderSupersede{0};
+    alignas(64) std::atomic<uint64_t> m_dropReasonQueueOverflow{0};
+    alignas(64) std::atomic<uint64_t> m_dropReasonConvertFail{0};
+    alignas(64) std::atomic<uint64_t> m_dropReasonStaleSeek{0};
+    alignas(64) std::atomic<uint64_t> m_discardedCatchupCount{0};
+    alignas(64) std::atomic<uint64_t> m_discardedSeekCount{0};
+    alignas(64) std::atomic<uint64_t> m_discardedShutdownCount{0};
 
     void recordDemuxTime(float us) {
         if (m_profilingEnabled.load(std::memory_order_relaxed)) {
@@ -32,9 +45,21 @@ struct PipelineMetrics {
         }
     }
 
+    void recordDecodeSubmitTime(float us) {
+        if (m_profilingEnabled.load(std::memory_order_relaxed)) {
+            m_decodeSubmitTimeUs.record(us);
+        }
+    }
+
     void recordDecodeTime(float us) {
         if (m_profilingEnabled.load(std::memory_order_relaxed)) {
             m_decodeTimePerFrameUs.record(us);
+        }
+    }
+
+    void recordFrameQueueWait(float us) {
+        if (m_profilingEnabled.load(std::memory_order_relaxed)) {
+            m_frameQueueWaitUs.record(us);
         }
     }
 

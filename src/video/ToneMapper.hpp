@@ -362,9 +362,15 @@ public:
     // pixels of table lookups and a 3x3 matrix; single-threaded that is
     // the largest cost in the conversion step, and splitting it puts it
     // back under the frame budget.
+    enum class Yuv10Format {
+        P010LE = 0,
+        YUV420P10LE
+    };
+
     void process(const uint8_t* src, int srcStride,
                  uint8_t* dst, int dstStride,
-                 int width, int height, int maxWorkers = 0) const {
+                 int width, int height, int maxWorkers = 0,
+                 bool dstRgba32 = false) const {
         if (!m_ready || !src || !dst || width <= 0 || height <= 0) {
             return;
         }
@@ -373,28 +379,91 @@ public:
         if (maxWorkers > 0) {
             workers = std::max(1, std::min(workers, maxWorkers));
         }
-        if (workers <= 1) {
-            processRows(src, srcStride, dst, dstStride, width, 0, height);
+        FrameWorkerPool::instance().parallelForRows(
+            height, workers,
+            [this, src, srcStride, dst, dstStride, width, dstRgba32](int y0, int y1) {
+                processRows(src, srcStride, dst, dstStride, width, y0, y1, dstRgba32);
+            });
+    }
+
+    // Fused single-pass 10-bit YUV 4:2:0 (P010LE or YUV420P10LE, BT.2020 NCL)
+    // unpack + resize + HDR->SDR BT.2390 tone map directly into RGB24 or RGBA32.
+    // Eliminates the intermediate 4K RGB48 buffer (~50 MB) and single-threaded
+    // libswscale unpack pass (~95-140 ms on ARM64/older FFmpeg).
+    void processYuv10(Yuv10Format fmt,
+                      const uint8_t* yPlane, int yStride,
+                      const uint8_t* uPlane, int uStride,
+                      const uint8_t* vPlane, int vStride,
+                      int srcWidth, int srcHeight, bool fullRange,
+                      uint8_t* dst, int dstStride,
+                      int dstWidth, int dstHeight,
+                      bool dstRgba32 = false, int maxWorkers = 0) const {
+        if (!m_ready || !yPlane || !uPlane || !dst ||
+            srcWidth <= 1 || srcHeight <= 1 || dstWidth <= 0 || dstHeight <= 0) {
+            return;
+        }
+        if (fmt == Yuv10Format::YUV420P10LE && !vPlane) {
             return;
         }
 
-        std::vector<std::thread> pool;
-        pool.reserve(static_cast<size_t>(workers) - 1);
-        const int rowsPer = (height + workers - 1) / workers;
-        for (int w = 1; w < workers; ++w) {
-            const int y0 = w * rowsPer;
-            if (y0 >= height) break;
-            const int y1 = std::min(y0 + rowsPer, height);
-            pool.emplace_back([this, src, srcStride, dst, dstStride, width, y0, y1]() {
-                processRows(src, srcStride, dst, dstStride, width, y0, y1);
+        int workers = chooseWorkerCount(dstWidth, dstHeight);
+        if (maxWorkers > 0) {
+            workers = std::max(1, std::min(workers, maxWorkers));
+        }
+
+        const int cw = (srcWidth + 1) / 2;
+        const int ch = (srcHeight + 1) / 2;
+
+        struct ColSample {
+            int sx0;
+            int sx1;
+            float lwx;
+            int cx0;
+            int cx1;
+            float cwx;
+        };
+        std::vector<ColSample> cols(static_cast<size_t>(dstWidth));
+        for (int dx = 0; dx < dstWidth; ++dx) {
+            float fx = (dstWidth == srcWidth)
+                           ? static_cast<float>(dx)
+                           : ((static_cast<float>(dx) + 0.5f) * static_cast<float>(srcWidth) /
+                              static_cast<float>(dstWidth) - 0.5f);
+            fx = std::clamp(fx, 0.0f, static_cast<float>(srcWidth - 1));
+            int sx0 = static_cast<int>(fx);
+            int sx1 = std::min(sx0 + 1, srcWidth - 1);
+            float lwx = fx - static_cast<float>(sx0);
+
+            // 4:2:0 chroma sample sites sit at (fx * 0.5f - 0.25f) horizontally (MPEG-2 siting)
+            float fcx = std::clamp((fx - 0.5f) * 0.5f, 0.0f, static_cast<float>(cw - 1));
+            int cx0 = static_cast<int>(fcx);
+            int cx1 = std::min(cx0 + 1, cw - 1);
+            float cwx = fcx - static_cast<float>(cx0);
+            cols[static_cast<size_t>(dx)] = {sx0, sx1, lwx, cx0, cx1, cwx};
+        }
+
+        const bool isHalfScale = (dstWidth * 2 == srcWidth && dstHeight * 2 == srcHeight &&
+                                  (srcWidth % 2) == 0 && (srcHeight % 2) == 0);
+        const bool isSameScale = (dstWidth == srcWidth && dstHeight == srcHeight);
+
+        const float yShift = (fmt == Yuv10Format::P010LE) ? 4096.0f : 64.0f;
+        const float yScale = fullRange
+                                 ? ((fmt == Yuv10Format::P010LE) ? (1.0f / 65472.0f) : (1.0f / 1023.0f))
+                                 : ((fmt == Yuv10Format::P010LE) ? (1.0f / 56064.0f) : (1.0f / 876.0f));
+        const float yZero = fullRange ? 0.0f : yShift;
+        const float uvCenter = (fmt == Yuv10Format::P010LE) ? 32768.0f : 512.0f;
+        const float uvScale = fullRange
+                                  ? ((fmt == Yuv10Format::P010LE) ? (1.0f / 65472.0f) : (1.0f / 1023.0f))
+                                  : ((fmt == Yuv10Format::P010LE) ? (1.0f / 57344.0f) : (1.0f / 896.0f));
+
+        FrameWorkerPool::instance().parallelForRows(
+            dstHeight, workers,
+            [=, &cols](int y0, int y1) {
+                processYuv10Rows(
+                    fmt, yPlane, yStride, uPlane, uStride, vPlane, vStride,
+                    srcHeight, dst, dstStride, dstWidth, dstHeight,
+                    cw, ch, cols.data(), isHalfScale, isSameScale,
+                    yZero, yScale, uvCenter, uvScale, dstRgba32, y0, y1);
             });
-        }
-        // The calling thread takes the first slice rather than idling.
-        processRows(src, srcStride, dst, dstStride, width, 0,
-                    std::min(rowsPer, height));
-        for (auto& t : pool) {
-            t.join();
-        }
     }
 
     // Exposed for tests: the full scalar path for one pixel, in the same
@@ -722,25 +791,47 @@ private:
     // math over contiguous arrays that vectorizes cleanly. Interleaved
     // per pixel, the gathers stall the arithmetic and the whole loop
     // compiles to scalar code; separated, only the gathers stay scalar.
-    // The body lives here so that the two dispatch targets below compile
-    // the identical source twice, once for a baseline machine and once
-    // with AVX2 enabled. always_inline is what actually lets the AVX2
-    // wrapper recompile it under its own target flags.
+    NAIKAV_TM_ALWAYS_INLINE
+    void finishBlock(float* lr, float* lg, float* lb, const float* gn,
+                     int n, uint8_t* d, bool dstRgba32) const {
+        for (int i = 0; i < n; ++i) {
+            const float r = lr[i] * gn[i];
+            const float g = lg[i] * gn[i];
+            const float b = lb[i] * gn[i];
+            float r7, g7, b7;
+            bt2020ToBt709(r, g, b, r7, g7, b7);
+            desaturateIntoRange(r7, g7, b7);
+            lr[i] = r7;
+            lg[i] = g7;
+            lb[i] = b7;
+        }
+        if (dstRgba32) {
+            for (int i = 0; i < n; ++i) {
+                encodePixel(lr[i], lg[i], lb[i], d[4 * i + 0],
+                            d[4 * i + 1], d[4 * i + 2]);
+                d[4 * i + 3] = 255;
+            }
+        } else {
+            for (int i = 0; i < n; ++i) {
+                encodePixel(lr[i], lg[i], lb[i], d[3 * i + 0],
+                            d[3 * i + 1], d[3 * i + 2]);
+            }
+        }
+    }
+
     NAIKAV_TM_ALWAYS_INLINE
     void processRowsImpl(const uint8_t* src, int srcStride,
                      uint8_t* dst, int dstStride,
-                     int width, int y0, int y1) const {
+                     int width, int y0, int y1, bool dstRgba32) const {
         alignas(32) float lr[kBlock];
         alignas(32) float lg[kBlock];
         alignas(32) float lb[kBlock];
         alignas(32) float gn[kBlock];
 
         const bool byCode = m_gainIndexedByCode;
+        const int bpp = dstRgba32 ? 4 : 3;
 
         for (int y = y0; y < y1; ++y) {
-            // Native-endian RGB48 (AV_PIX_FMT_RGB48 resolves to the LE or
-            // BE variant to match the host), so the row reads directly as
-            // uint16_t. av_frame_get_buffer's alignment covers the cast.
             const uint16_t* rowSrc =
                 reinterpret_cast<const uint16_t*>(src + static_cast<size_t>(y) * srcStride);
             uint8_t* rowDst = dst + static_cast<size_t>(y) * dstStride;
@@ -748,9 +839,8 @@ private:
             for (int x0 = 0; x0 < width; x0 += kBlock) {
                 const int n = std::min(kBlock, width - x0);
                 const uint16_t* s = rowSrc + static_cast<size_t>(x0) * 3;
-                uint8_t* d = rowDst + static_cast<size_t>(x0) * 3;
+                uint8_t* d = rowDst + static_cast<size_t>(x0) * bpp;
 
-                // Phase 1: table reads into planar form.
                 for (int i = 0; i < n; ++i) {
                     const uint16_t cr = s[3 * i + 0];
                     const uint16_t cg = s[3 * i + 1];
@@ -763,7 +853,6 @@ private:
                     }
                 }
 
-                // Phase 1b: HLG's OOTF, which needs the decoded values.
                 if (!byCode) {
                     for (int i = 0; i < n; ++i) {
                         const float ys = 0.2627f * lr[i] + 0.6780f * lg[i] + 0.0593f * lb[i];
@@ -776,55 +865,242 @@ private:
                     }
                 }
 
-                // Phase 2: the vectorizable part -- tone-map gain, gamut
-                // conversion, and the soft gamut clip, with no gathers
-                // and no branches.
+                finishBlock(lr, lg, lb, gn, n, d, dstRgba32);
+            }
+        }
+    }
+
+    template <typename ColArray>
+    NAIKAV_TM_ALWAYS_INLINE
+    void processYuv10RowsImpl(Yuv10Format fmt,
+                              const uint8_t* yPlane, int yStride,
+                              const uint8_t* uPlane, int uStride,
+                              const uint8_t* vPlane, int vStride,
+                              int srcHeight, uint8_t* dst, int dstStride,
+                              int dstWidth, int dstHeight,
+                              int cw, int ch, const ColArray* cols,
+                              bool isHalfScale, bool isSameScale,
+                              float yZero, float yScale,
+                              float uvCenter, float uvScale,
+                              bool dstRgba32, int dy0, int dy1) const {
+        (void)cw;
+        alignas(32) float lr[kBlock];
+        alignas(32) float lg[kBlock];
+        alignas(32) float lb[kBlock];
+        alignas(32) float gn[kBlock];
+
+        const bool byCode = m_gainIndexedByCode;
+        const bool isP010 = (fmt == Yuv10Format::P010LE);
+        const int bpp = dstRgba32 ? 4 : 3;
+        constexpr float kEotfMax = static_cast<float>(kEotfLutSize - 1);
+
+        for (int dy = dy0; dy < dy1; ++dy) {
+            uint8_t* rowDst = dst + static_cast<size_t>(dy) * dstStride;
+
+            const uint16_t* yRow0 = nullptr;
+            const uint16_t* yRow1 = nullptr;
+            float lwy = 0.0f;
+            int cy0 = 0, cy1 = 0;
+            float cwy = 0.0f;
+
+            if (isHalfScale) {
+                yRow0 = reinterpret_cast<const uint16_t*>(yPlane + static_cast<size_t>(dy * 2) * yStride);
+                yRow1 = reinterpret_cast<const uint16_t*>(yPlane + static_cast<size_t>(dy * 2 + 1) * yStride);
+                cy0 = std::min(dy, ch - 1);
+                cy1 = cy0;
+            } else {
+                const float fy = isSameScale
+                    ? static_cast<float>(dy)
+                    : std::clamp((static_cast<float>(dy) + 0.5f) * static_cast<float>(srcHeight) /
+                                     static_cast<float>(dstHeight) - 0.5f,
+                                 0.0f, static_cast<float>(srcHeight - 1));
+                const int sy0 = static_cast<int>(fy);
+                const int sy1 = std::min(sy0 + 1, srcHeight - 1);
+                lwy = fy - static_cast<float>(sy0);
+                yRow0 = reinterpret_cast<const uint16_t*>(yPlane + static_cast<size_t>(sy0) * yStride);
+                yRow1 = reinterpret_cast<const uint16_t*>(yPlane + static_cast<size_t>(sy1) * yStride);
+
+                const float fcy = std::clamp((fy - 0.5f) * 0.5f, 0.0f, static_cast<float>(ch - 1));
+                cy0 = static_cast<int>(fcy);
+                cy1 = std::min(cy0 + 1, ch - 1);
+                cwy = fcy - static_cast<float>(cy0);
+            }
+
+            const uint16_t* uRow0 = reinterpret_cast<const uint16_t*>(uPlane + static_cast<size_t>(cy0) * uStride);
+            const uint16_t* uRow1 = reinterpret_cast<const uint16_t*>(uPlane + static_cast<size_t>(cy1) * uStride);
+            const uint16_t* vRow0 = isP010 ? nullptr : reinterpret_cast<const uint16_t*>(vPlane + static_cast<size_t>(cy0) * vStride);
+            const uint16_t* vRow1 = isP010 ? nullptr : reinterpret_cast<const uint16_t*>(vPlane + static_cast<size_t>(cy1) * vStride);
+
+            for (int x0 = 0; x0 < dstWidth; x0 += kBlock) {
+                const int n = std::min(kBlock, dstWidth - x0);
+                uint8_t* d = rowDst + static_cast<size_t>(x0) * bpp;
+
                 for (int i = 0; i < n; ++i) {
-                    const float r = lr[i] * gn[i];
-                    const float g = lg[i] * gn[i];
-                    const float b = lb[i] * gn[i];
-                    float r7, g7, b7;
-                    bt2020ToBt709(r, g, b, r7, g7, b7);
-                    desaturateIntoRange(r7, g7, b7);
-                    lr[i] = r7;
-                    lg[i] = g7;
-                    lb[i] = b7;
+                    const int dx = x0 + i;
+                    float yRaw = 0.0f;
+                    float uRaw = 0.0f;
+                    float vRaw = 0.0f;
+
+                    if (isHalfScale) {
+                        const int sx = dx * 2;
+                        yRaw = 0.25f * static_cast<float>(
+                            static_cast<uint32_t>(yRow0[sx]) + yRow0[sx + 1] +
+                            yRow1[sx] + yRow1[sx + 1]);
+                        if (isP010) {
+                            uRaw = static_cast<float>(uRow0[dx * 2]);
+                            vRaw = static_cast<float>(uRow0[dx * 2 + 1]);
+                        } else {
+                            uRaw = static_cast<float>(uRow0[dx]);
+                            vRaw = static_cast<float>(vRow0[dx]);
+                        }
+                    } else {
+                        const auto& c = cols[dx];
+                        if (isSameScale) {
+                            yRaw = static_cast<float>(yRow0[dx]);
+                        } else {
+                            const float yTop = static_cast<float>(yRow0[c.sx0]) +
+                                               (static_cast<float>(yRow0[c.sx1]) - static_cast<float>(yRow0[c.sx0])) * c.lwx;
+                            const float yBot = static_cast<float>(yRow1[c.sx0]) +
+                                               (static_cast<float>(yRow1[c.sx1]) - static_cast<float>(yRow1[c.sx0])) * c.lwx;
+                            yRaw = yTop + (yBot - yTop) * lwy;
+                        }
+
+                        if (isP010) {
+                            const int idx0 = c.cx0 * 2;
+                            const int idx1 = c.cx1 * 2;
+                            const float u00 = static_cast<float>(uRow0[idx0]);
+                            const float u10 = static_cast<float>(uRow0[idx1]);
+                            const float u01 = static_cast<float>(uRow1[idx0]);
+                            const float u11 = static_cast<float>(uRow1[idx1]);
+                            const float uTop = u00 + (u10 - u00) * c.cwx;
+                            const float uBot = u01 + (u11 - u01) * c.cwx;
+                            uRaw = uTop + (uBot - uTop) * cwy;
+
+                            const float v00 = static_cast<float>(uRow0[idx0 + 1]);
+                            const float v10 = static_cast<float>(uRow0[idx1 + 1]);
+                            const float v01 = static_cast<float>(uRow1[idx0 + 1]);
+                            const float v11 = static_cast<float>(uRow1[idx1 + 1]);
+                            const float vTop = v00 + (v10 - v00) * c.cwx;
+                            const float vBot = v01 + (v11 - v01) * c.cwx;
+                            vRaw = vTop + (vBot - vTop) * cwy;
+                        } else {
+                            const float u00 = static_cast<float>(uRow0[c.cx0]);
+                            const float u10 = static_cast<float>(uRow0[c.cx1]);
+                            const float u01 = static_cast<float>(uRow1[c.cx0]);
+                            const float u11 = static_cast<float>(uRow1[c.cx1]);
+                            const float uTop = u00 + (u10 - u00) * c.cwx;
+                            const float uBot = u01 + (u11 - u01) * c.cwx;
+                            uRaw = uTop + (uBot - uTop) * cwy;
+
+                            const float v00 = static_cast<float>(vRow0[c.cx0]);
+                            const float v10 = static_cast<float>(vRow0[c.cx1]);
+                            const float v01 = static_cast<float>(vRow1[c.cx0]);
+                            const float v11 = static_cast<float>(vRow1[c.cx1]);
+                            const float vTop = v00 + (v10 - v00) * c.cwx;
+                            const float vBot = v01 + (v11 - v01) * c.cwx;
+                            vRaw = vTop + (vBot - vTop) * cwy;
+                        }
+                    }
+
+                    const float yn = (yRaw - yZero) * yScale;
+                    const float cb = (uRaw - uvCenter) * uvScale;
+                    const float cr = (vRaw - uvCenter) * uvScale;
+
+                    const float rp = std::clamp(yn + 1.474600f * cr, 0.0f, 1.0f);
+                    const float gp = std::clamp(yn - 0.164553f * cb - 0.571353f * cr, 0.0f, 1.0f);
+                    const float bp = std::clamp(yn + 1.881400f * cb, 0.0f, 1.0f);
+
+                    lr[i] = posLookup(m_eotf, rp * kEotfMax);
+                    lg[i] = posLookup(m_eotf, gp * kEotfMax);
+                    lb[i] = posLookup(m_eotf, bp * kEotfMax);
+                    if (byCode) {
+                        const float maxp = std::max(rp, std::max(gp, bp));
+                        gn[i] = posLookup(m_gain, maxp * kEotfMax);
+                    }
                 }
 
-                // Phase 3: encode, the second unavoidable gather.
-                for (int i = 0; i < n; ++i) {
-                    encodePixel(lr[i], lg[i], lb[i], d[3 * i + 0],
-                                d[3 * i + 1], d[3 * i + 2]);
+                if (!byCode) {
+                    for (int i = 0; i < n; ++i) {
+                        const float ys = 0.2627f * lr[i] + 0.6780f * lg[i] + 0.0593f * lb[i];
+                        const float scale = posLookup(m_ootf, ys * (kGainLutSize - 1));
+                        lr[i] *= scale;
+                        lg[i] *= scale;
+                        lb[i] *= scale;
+                        const float maxc = std::max(lr[i], std::max(lg[i], lb[i]));
+                        gn[i] = posLookup(m_gain, maxc * m_gainNitsScale);
+                    }
                 }
+
+                finishBlock(lr, lg, lb, gn, n, d, dstRgba32);
             }
         }
     }
 
 #if NAIKAV_TM_MULTIVERSION
-    // Same source, compiled for AVX2. Phase 2 -- the tone-map gain, the
-    // BT.2020 -> BT.709 matrix and the soft gamut clip -- is branch-free
-    // and gather-free precisely so it can be vectorised here.
     NAIKAV_TM_TARGET_AVX2
     void processRowsAvx2(const uint8_t* src, int srcStride,
                          uint8_t* dst, int dstStride,
-                         int width, int y0, int y1) const {
-        processRowsImpl(src, srcStride, dst, dstStride, width, y0, y1);
+                         int width, int y0, int y1, bool dstRgba32) const {
+        processRowsImpl(src, srcStride, dst, dstStride, width, y0, y1, dstRgba32);
+    }
+
+    template <typename ColArray>
+    NAIKAV_TM_TARGET_AVX2
+    void processYuv10RowsAvx2(Yuv10Format fmt,
+                              const uint8_t* yPlane, int yStride,
+                              const uint8_t* uPlane, int uStride,
+                              const uint8_t* vPlane, int vStride,
+                              int srcHeight, uint8_t* dst, int dstStride,
+                              int dstWidth, int dstHeight,
+                              int cw, int ch, const ColArray* cols,
+                              bool isHalfScale, bool isSameScale,
+                              float yZero, float yScale,
+                              float uvCenter, float uvScale,
+                              bool dstRgba32, int dy0, int dy1) const {
+        processYuv10RowsImpl(fmt, yPlane, yStride, uPlane, uStride, vPlane, vStride,
+                             srcHeight, dst, dstStride, dstWidth, dstHeight,
+                             cw, ch, cols, isHalfScale, isSameScale,
+                             yZero, yScale, uvCenter, uvScale, dstRgba32, dy0, dy1);
     }
 #endif
 
-    // Runtime dispatch. The check is one cached predicate, not a per-pixel
-    // cost, and it keeps the binary runnable on machines without AVX2 --
-    // building the whole player with -mavx2 would not.
     void processRows(const uint8_t* src, int srcStride,
                      uint8_t* dst, int dstStride,
-                     int width, int y0, int y1) const {
+                     int width, int y0, int y1, bool dstRgba32) const {
 #if NAIKAV_TM_MULTIVERSION
         if (hasAvx2()) {
-            processRowsAvx2(src, srcStride, dst, dstStride, width, y0, y1);
+            processRowsAvx2(src, srcStride, dst, dstStride, width, y0, y1, dstRgba32);
             return;
         }
 #endif
-        processRowsImpl(src, srcStride, dst, dstStride, width, y0, y1);
+        processRowsImpl(src, srcStride, dst, dstStride, width, y0, y1, dstRgba32);
+    }
+
+    template <typename ColArray>
+    void processYuv10Rows(Yuv10Format fmt,
+                          const uint8_t* yPlane, int yStride,
+                          const uint8_t* uPlane, int uStride,
+                          const uint8_t* vPlane, int vStride,
+                          int srcHeight, uint8_t* dst, int dstStride,
+                          int dstWidth, int dstHeight,
+                          int cw, int ch, const ColArray* cols,
+                          bool isHalfScale, bool isSameScale,
+                          float yZero, float yScale,
+                          float uvCenter, float uvScale,
+                          bool dstRgba32, int dy0, int dy1) const {
+#if NAIKAV_TM_MULTIVERSION
+        if (hasAvx2()) {
+            processYuv10RowsAvx2(fmt, yPlane, yStride, uPlane, uStride, vPlane, vStride,
+                                 srcHeight, dst, dstStride, dstWidth, dstHeight,
+                                 cw, ch, cols, isHalfScale, isSameScale,
+                                 yZero, yScale, uvCenter, uvScale, dstRgba32, dy0, dy1);
+            return;
+        }
+#endif
+        processYuv10RowsImpl(fmt, yPlane, yStride, uPlane, uStride, vPlane, vStride,
+                             srcHeight, dst, dstStride, dstWidth, dstHeight,
+                             cw, ch, cols, isHalfScale, isSameScale,
+                             yZero, yScale, uvCenter, uvScale, dstRgba32, dy0, dy1);
     }
 };
 

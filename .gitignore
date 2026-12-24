@@ -65,3 +65,19 @@ desktop.ini
 # Python bytecode from local tooling.
 __pycache__/
 *.pyc
+
+# Local backup/release archives.
+*.zip
+
+# Installer build & distribution outputs.
+.tools/
+dist/
+installer/staging/
+installer/build/
+installer/tmp/
+*.msi
+*.cab
+*.wixpdb
+*.wixobj
+*.wixipl
+*.msi.sha256

@@ -47,7 +47,7 @@ The scope specifies the codebase module affected by your commit. The following l
 - **Subsystems**: `audio` (`AudioDecoder`), `video` (`VideoDecoder`), `subtitle` (Subtitles / text overlays), `renderer` (Texture mapping, SDL YUV).
 - **Libraries/UI**: `ffmpeg` (AVCodec, AVFormat, SWScale integration), `imgui` (Dear ImGui settings/wrappers), `ui` (`PlayerUI` overlays, HUD), `network` (Network streaming features).
 - **Build/Meta**: `build` (Build targets), `cmake` (`CMakeLists.txt`), `docs` (Manuals/Guides), `tests` (`tests.cpp`).
-- **Platforms**: `linux`, `windows`, `macos`, `android`.
+- **Platforms**: `linux`, `windows`, `rpi`.
 
 *If a commit spans multiple scopes or doesn't fit any particular scope, you may omit the parentheses and scope entirely (e.g. `feat: improve cross-platform key binds`).*
 

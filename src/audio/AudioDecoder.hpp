@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <mutex>
 #include <string>
+#include <chrono>
 #include "core/ThreadSafeQueue.hpp"
 #include "audio/dsp/DspChain.hpp"
 #include "audio/dsp/Limiter.hpp"
@@ -102,6 +103,9 @@ private:
     // Audio Clock synchronization variables
     double m_clock; // Current audio clock (in seconds)
     std::mutex m_clockMutex;
+    double m_lastRawClockSec = 0.0;
+    double m_lastReturnedClockSec = 0.0;
+    std::chrono::steady_clock::time_point m_lastRawClockTp{};
 
     // Frames of this buffer already handed to the device at the moment
     // m_clock was last written. The clock and the buffer offset are two
@@ -157,6 +161,7 @@ private:
     std::atomic<uint64_t> m_callbackCount{0};
     std::atomic<uint64_t> m_silenceInjections{0};
     std::atomic<uint64_t> m_silenceBytes{0};
+    std::atomic<bool> m_outputDrained{false};
 
     // Which decodeAndResample() exit path produced a silent block, so an
     // underrun can be attributed rather than guessed at.
@@ -299,6 +304,7 @@ private:
     // SpectrumAnalyzer.hpp. Disabled by default; a display feature, not
     // an audio effect -- never modifies the signal.
     naikav::dsp::SpectrumAnalyzer m_spectrum;
+    std::atomic<bool> m_visualizerActive{false};
 
     // Final safety backstop, run unconditionally as the very last DSP
     // step (after m_widener), independent of m_dsp's own Limiter and of
@@ -443,6 +449,7 @@ public:
     uint64_t getCallbackCount() const { return m_callbackCount.load(std::memory_order_relaxed); }
     uint64_t getSilenceInjectionCount() const { return m_silenceInjections.load(std::memory_order_relaxed); }
     uint64_t getSilenceBytes() const { return m_silenceBytes.load(std::memory_order_relaxed); }
+    bool isOutputDrained() const { return m_outputDrained.load(std::memory_order_acquire); }
     uint64_t getQueueEmptyCount() const { return m_queueEmptyCount.load(std::memory_order_relaxed); }
     // Decoded audio frames dropped for lateness. Non-zero means audible
     // discontinuities that the silence counters above do NOT cover.
@@ -469,6 +476,7 @@ public:
     // (see AudioOutputBitDepth).
     void setOutputBitDepth(AudioOutputBitDepth depth) { m_outputBitDepth = depth; }
     AudioOutputBitDepth getOutputBitDepth() const { return m_outputBitDepth; }
+    int getOutputBytesPerSample() const { return m_outputBytesPerSample; }
 
     // Must be called before init(): selects which playback device to open
     // by name (see m_outputDeviceName above). Empty string = OS default.
@@ -600,6 +608,7 @@ public:
     // SpectrumAnalyzer's own seqlock -- needs no external synchronization.
     std::vector<float> getSpectrumMagnitudesDb() const { return m_spectrum.getMagnitudesDb(); }
     std::vector<float> getWaveformSamples() const { return m_spectrum.getWaveformSamples(); }
+    void setVisualizerActive(bool active) { m_visualizerActive.store(active, std::memory_order_relaxed); }
     static int getSpectrumNumBins() { return naikav::dsp::SpectrumAnalyzer::kNumBins; }
     double getSpectrumBinFrequencyHz(int bin) const { return m_spectrum.binFrequencyHz(bin); }
 };

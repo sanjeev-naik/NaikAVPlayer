@@ -193,3 +193,8 @@ inline uint64_t naikavPacketGeneration(const AVPacket* packet,
     return currentGeneration;
 #endif
 }
+
+// Cleanup callback for ThreadSafeQueue<AVPacket*> operations.
+inline void naikavFreePacket(AVPacket*& pkt) {
+    av_packet_free(&pkt);
+}

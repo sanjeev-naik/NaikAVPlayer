@@ -20,9 +20,9 @@ Before opening a bug report, please ensure you are running the latest version of
 
 *Please fill in the system configuration details below:*
 - **OS**: [e.g., Windows 11, Ubuntu 22.04 LTS, macOS Sonoma]
-- **NaikAVPlayer Version / Commit Hash**: [e.g., v1.2.0 or commit hash 9a8b7c]
-- **FFmpeg Version**: [e.g., FFmpeg 5.x, 6.0, 7.0]
-- **SDL Version**: [e.g., SDL 2.28.5 or 3.x]
+- **NaikAVPlayer Version / Commit Hash**: [e.g., v1.0.0 or commit hash f030d89]
+- **FFmpeg Version**: [e.g., FFmpeg 5.x, 6.x, 8.1.2]
+- **SDL Version**: [e.g., SDL 3.4.0]
 - **GPU & Drivers**: [e.g., NVIDIA RTX 4070 Driver 546.33, Intel Iris Xe]
 - **Hardware Decoder configuration**: [e.g., Enabled (QSV, CUVID, DXVA2), or Software fallback only]
 

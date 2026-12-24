@@ -21,7 +21,14 @@ jobs:
 
       - name: Install System Dependencies
         run: |
-          sudo apt-get update
+          # Remove pre-configured Microsoft apt sources (unused by this build)
+          # to avoid upstream 403/CDN failures on ubuntu-latest breaking apt-get update.
+          for f in /etc/apt/sources.list.d/*; do
+            if [ -f "$f" ] && grep -q "packages\.microsoft\.com" "$f"; then
+              sudo rm -f "$f"
+            fi
+          done
+          sudo apt-get -o Acquire::Retries=3 update
           sudo apt-get install -y \
             pkg-config \
             libasound2-dev \
@@ -81,9 +88,9 @@ jobs:
 
       - name: Capture and Filter Coverage
         run: |
-          lcov --directory build-linux --capture --output-file coverage.info --ignore-errors negative,unused,gcov
-          lcov --remove coverage.info '/usr/*' '*/thirdparty/*' '*/tests/*' --output-file coverage.info --ignore-errors negative,unused,gcov
-          lcov --list coverage.info --ignore-errors negative,unused,gcov
+          lcov --directory build-linux --capture --output-file coverage.info --ignore-errors negative,unused,gcov,inconsistent,inconsistent
+          lcov --remove coverage.info '/usr/*' '*/thirdparty/*' '*/tests/*' --output-file coverage.info --ignore-errors negative,unused,gcov,inconsistent,inconsistent
+          lcov --list coverage.info --ignore-errors negative,unused,gcov,inconsistent,inconsistent
 
       - name: Upload Coverage to Codecov
         uses: codecov/codecov-action@0fb7174895f61a3b6b78fc075e0cd60383518dac # v5.5.5
@@ -252,7 +259,14 @@ jobs:
       - name: Install System Dependencies (Linux)
         if: matrix.os_name == 'linux'
         run: |
-          sudo apt-get update
+          # Remove pre-configured Microsoft apt sources (unused by this build)
+          # to avoid upstream 403/CDN failures on ubuntu-latest breaking apt-get update.
+          for f in /etc/apt/sources.list.d/*; do
+            if [ -f "$f" ] && grep -q "packages\.microsoft\.com" "$f"; then
+              sudo rm -f "$f"
+            fi
+          done
+          sudo apt-get -o Acquire::Retries=3 update
           sudo apt-get install -y \
             pkg-config \
             libasound2-dev \

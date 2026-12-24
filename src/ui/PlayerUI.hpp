@@ -240,6 +240,13 @@ public:
 
     // Get visibility state
     bool isControlsVisible() const { return m_controlsVisible; }
+
+    bool hasActiveOverlay(double currentSystemTime) const {
+        return m_controlsVisible || m_showDiagnostics || m_showAudioSettings ||
+               m_showPlaylistPanel || m_showHdrPanel || m_showColorPanel ||
+               m_showLoadFileDialog || m_seekDragActive ||
+               (m_toast.expiryTime > currentSystemTime);
+    }
 };
 
 

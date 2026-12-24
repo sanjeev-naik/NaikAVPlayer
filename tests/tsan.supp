@@ -18,6 +18,9 @@ race:PULSEAUDIO_Init
 # to the fetched SDL3 dependency, not application code.
 race:SDL_InitAudio
 race:SDL_GetCurrentAudioDriver_REAL
+# Suppress lock-order-inversion / races from external uninstrumented libdbus
+# triggered internally during SDL_Init / SDL_Quit on Linux.
+called_from_lib:libdbus-1.so
 # Suppress data races from uninstrumented FFmpeg libraries (libavcodec, libavformat, etc.)
 called_from_lib:libavcodec
 called_from_lib:libavformat

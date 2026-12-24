@@ -5,7 +5,6 @@
 #include <vector>
 #include <mutex>
 #include <atomic>
-#include <memory>
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -26,10 +25,8 @@ private:
     std::vector<SubtitleEvent> m_events;
 
     bool m_isExternal = false;
-    std::string m_externalFilePath;
 
     const std::atomic<uint64_t>* m_seekGeneration = nullptr;
-    uint64_t m_lastObservedGeneration = 0;
 
     void parseSrtVttFallback(const std::string& filepath);
     void parseAssSsaFallback(const std::string& filepath);
@@ -69,7 +66,6 @@ public:
     }
 
     bool isExternal() const { return m_isExternal; }
-    const std::string& getExternalFilePath() const { return m_externalFilePath; }
     size_t getEventCount() const;
 };
 
