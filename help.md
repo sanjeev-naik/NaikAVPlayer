@@ -356,7 +356,7 @@ The user interface uses Dear ImGui with frosted translucency overlay, high-DPI f
 - **Mute / Unmute**: Click the speaker icon button in the controls dock or press `M` to toggle audio mute on/off with on-screen Toast feedback.
 
 ### Video Frame Screenshot Export (PNG)
-- **Hotkey `S`**: Capture the current video frame as a lossless full-resolution PNG image.
+- **Hotkey `S`**: Capture the current video frame as a lossless full-resolution PNG image (during Linux VA-API zero-copy playback, performs a one-time on-demand hardware-to-CPU frame transfer).
 - **Output Directory**: Saved directly to the `screenshots/` directory relative to the executable/working directory.
 - **Filename Formatting**: Automatically formatted as `NaikAVPlayer_<basename>_<YYYYMMDD_HHMMSS>_<time>.png` (e.g. `NaikAVPlayer_sample_20260820_212500_01m23s.png`).
 - **Toast Notifications**: Surfaces an on-screen toast displaying the saved filepath on success, or an error description if capture fails.
@@ -492,7 +492,7 @@ src/
 ├── playlist/  header-only queue/repeat/shuffle/M3U8 module (see Section 5f)
 ├── subtitle/  SubtitleDecoder.{hpp,cpp}, SubtitleTrack.hpp — decoding, parsing, sync, sanitization
 ├── ui/        PlayerUI.{hpp,cpp} — ImGui controls dock, diagnostics HUD, audio panel, subtitle overlay
-└── video/     VideoDecoder.{hpp,cpp}, D3D11VideoProcessor.hpp, ToneMapper.hpp, ColorAdjust.hpp, FrameExporter.hpp — HW/SW decode, D3D11 zero-copy/HLSL/VideoProcessorBlt (Windows), frame conversion, HDR→SDR tone mapping, picture adjustment, PNG screenshot export
+└── video/     VideoDecoder.{hpp,cpp}, D3D11VideoProcessor.hpp, VaapiEglProcessor_linux.hpp, ToneMapper.hpp, ColorAdjust.hpp, FrameExporter.hpp — HW/SW decode, D3D11 zero-copy/HLSL/VideoProcessorBlt (Windows), VA-API/DRM_PRIME/EGL DMA-BUF zero-copy & GLSL BT.2390 (Linux), frame conversion, CPU HDR→SDR tone mapping, picture adjustment, PNG screenshot export
 
 installer/     Package.wxs, CustomUI.wxs, NaikMsiHelper.{cpp,def}, assets/ — WiX Toolset v5 Windows x64 MSI installer & native upgrade/uninstall helper
 generate_deb.sh — Linux Debian/Ubuntu (.deb) self-contained installer package builder
@@ -509,7 +509,7 @@ generate_deb.sh — Linux Debian/Ubuntu (.deb) self-contained installer package 
 ## 5. Hardware Acceleration & Dynamic Fallback
 
 - **Windows Decoders:** Tries `h264_d3d11va`, `h264_dxva2`, `h264_qsv`, `h264_cuvid`.
-- **Linux Decoders:** Probes native `AVHWDeviceContext` backends (`VAAPI` with runtime `libva.so.2` `vaQueryConfigProfiles`/`VAEntrypointVLD` validation, then `DRM`) first, then codec-specific fallbacks (`h264_qsv`/`h264_cuvid`/`h264_v4l2m2m`, `hevc_v4l2m2m`/`hevc_qsv`/`hevc_cuvid`, `vp9_qsv`/`vp9_cuvid`, `av1_qsv`/`av1_cuvid`). `*_qsv` candidates are pre-checked with `AV_HWDEVICE_TYPE_QSV` before opening, and unsupported hardware profiles (such as AV1 on Intel Gen9.5) fall back cleanly to software (`libdav1d` / FFmpeg).
+- **Linux Decoders & Zero-Copy Pipeline:** Probes native `AVHWDeviceContext` backends (`VAAPI` with runtime `libva.so.2` `vaQueryConfigProfiles`/`VAEntrypointVLD` **and** per-profile `vaQuerySurfaceAttributes` `maxWidth`/`maxHeight` validation, then `DRM`) first, then codec-specific fallbacks (`h264_qsv`/`h264_cuvid`/`h264_v4l2m2m`, `hevc_v4l2m2m`/`hevc_qsv`/`hevc_cuvid`, `vp9_qsv`/`vp9_cuvid`, `av1_qsv`/`av1_cuvid`). `*_qsv` candidates are pre-checked with `AV_HWDEVICE_TYPE_QSV` before opening; unsupported profiles (e.g. AV1 on Intel Gen9.5) and resolutions above hardware caps (e.g. 8K H.264 > 4096×4096 on Gen9.5) skip cleanly to multi-threaded software decode (`libdav1d` / `h264` / `hevc`). When SDL3 uses OpenGL/GLES2 with `EGL_EXT_image_dma_buf_import`, `VaapiEglProcessor` (`src/video/VaapiEglProcessor_linux.hpp`, `#ifdef __linux__`) keeps `VASurface`s in VRAM via async `vaExportSurfaceHandle(DRM_PRIME_2)` (with `av_hwframe_map()` fallback), caches `EGLImageKHR`s per `VASurfaceID`, supports 0-based Intel `iHD` surface IDs, handles `NV12`/`P010LE` (`uIs10Bit` exact range scaling, modifier-free retry), runs GPU BT.2390 PQ/HLG tone mapping + color adjustments, and falls back to CPU readback + SDL texture if `setFrame()` fails. On Linux, `m_decodedFrameQueue` is tightened for `>= 7680x4320` (8K) to `1` frame (HW, preventing VCS/Wayland fence pile-up) and `3` frames (SW, cutting RSS).
 - **Dynamic Software Fallback:** If hardware decoder initialization fails or encounters runtime surface mapping errors, the decoder pipeline releases the hardware context, configures software `h264`, and resubmits pending packets seamlessly without crashing or dropping playback state.
 - **Raspberry Pi 5 note:** The BCM2712 SoC has no hardware H.264 M2M decode block (only HEVC, via `rpi-hevc-dec`), so `h264_v4l2m2m` always fails to open for H.264 content on Pi 5 and the pipeline falls back to software `h264` decoding by design — see [Section 9](#9-troubleshooting).
 

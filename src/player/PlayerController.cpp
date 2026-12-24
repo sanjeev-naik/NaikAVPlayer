@@ -152,11 +152,23 @@ bool PlayerController::openFile(const std::string& filename, bool resetPlaylist)
                 // surfaces vs 6; HW decode latency is sub-2ms), 6 for 4K SW bursts, 8 <=1080p.
                 const int vw = m_videoDecoder->getWidth();
                 const int vh = m_videoDecoder->getHeight();
+#ifdef __linux__
+                if (vw >= 7680 || vh >= 4320) {
+                    // 8K frames are 50+ MB each (SW) or heavy VCS queue items (HW):
+                    // keep queue tight to cut RSS (~150 MB SW) and Wayland fence backlog.
+                    m_decodedFrameQueue.setCapacity(m_videoDecoder->isHardware() ? 1 : 3);
+                } else if (vw >= 2560 || vh >= 1440) {
+                    m_decodedFrameQueue.setCapacity(m_videoDecoder->isHardware() ? 4 : 6);
+                } else {
+                    m_decodedFrameQueue.setCapacity(8);
+                }
+#else
                 if (vw >= 2560 || vh >= 1440) {
                     m_decodedFrameQueue.setCapacity(m_videoDecoder->isHardware() ? 4 : 6);
                 } else {
                     m_decodedFrameQueue.setCapacity(8);
                 }
+#endif
             }
         }
 
@@ -1403,7 +1415,16 @@ void PlayerController::videoThreadLoop() {
                                 m_colorInfoCached = true;
                             }
                             srcFrame = m_videoDecoder->getYUVFrame();
-                            if (srcFrame && srcFrame->data[0]) {
+#ifdef __linux__
+                            const bool hasSrcPayload =
+                                srcFrame &&
+                                (srcFrame->data[0] ||
+                                 (srcFrame->format == AV_PIX_FMT_VAAPI &&
+                                  srcFrame->hw_frames_ctx));
+#else
+                            const bool hasSrcPayload = srcFrame && srcFrame->data[0];
+#endif
+                            if (hasSrcPayload) {
                                 framePts = m_videoDecoder->getCurrentFramePts();
                                 frameWidth = srcFrame->width;
                                 frameHeight = srcFrame->height;
@@ -1419,6 +1440,24 @@ void PlayerController::videoThreadLoop() {
             }
         }
 
+#ifdef __linux__
+        const bool srcFrameValid =
+            srcFrame &&
+            (srcFrame->data[0] ||
+             (srcFrame->format == AV_PIX_FMT_VAAPI && srcFrame->hw_frames_ctx));
+        if (decoded && m_catchupEpoch.load() != decodeEpoch) {
+            // Stale pre-seek frame; discard separately from steady playback drops.
+            m_metrics->m_dropReasonStaleSeek.fetch_add(1, std::memory_order_relaxed);
+        } else if (skippedForCatchup) {
+            m_metrics->m_discardedCatchupCount.fetch_add(1, std::memory_order_relaxed);
+        } else if (droppedLateDecode) {
+            m_metrics->incrementFramesDropped();
+            m_metrics->m_dropReasonLateDecode.fetch_add(1, std::memory_order_relaxed);
+        } else if (decoded && (!converted || !srcFrameValid)) {
+            m_metrics->incrementFramesDropped();
+            m_metrics->m_dropReasonConvertFail.fetch_add(1, std::memory_order_relaxed);
+        } else if (decoded && converted && srcFrameValid) {
+#else
         if (decoded && m_catchupEpoch.load() != decodeEpoch) {
             // Stale pre-seek frame; discard separately from steady playback drops.
             m_metrics->m_dropReasonStaleSeek.fetch_add(1, std::memory_order_relaxed);
@@ -1431,6 +1470,7 @@ void PlayerController::videoThreadLoop() {
             m_metrics->incrementFramesDropped();
             m_metrics->m_dropReasonConvertFail.fetch_add(1, std::memory_order_relaxed);
         } else if (decoded && converted && srcFrame && srcFrame->data[0]) {
+#endif
             SeekCatchupMode mode = m_catchupMode.load();
             // A silent landing shows nothing until the target frame: frames
             // decoded on the way there are discarded, not displayed.

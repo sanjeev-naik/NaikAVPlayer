@@ -8,6 +8,9 @@
 #ifdef _WIN32
 #include "video/D3D11VideoProcessor.hpp"
 #endif
+#ifdef __linux__
+#include "video/VaapiEglProcessor_linux.hpp"
+#endif
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
 #include <imgui.h>
@@ -704,6 +707,12 @@ int main(int argc, char *argv[]) {
     }
   }
 #endif
+#ifdef __linux__
+  naikav::video::VaapiEglProcessor vaapiProcessor;
+  if (!forceSoftware && vaapiProcessor.init(renderer)) {
+    controller.setGpuZeroCopyEnabled(true);
+  }
+#endif
   PlayerUI playerUI(controller);
   playerUI.init();
 
@@ -914,6 +923,9 @@ int main(int argc, char *argv[]) {
             << std::endl;
 
   bool d3d11DirectActive = false;
+#ifdef __linux__
+  bool vaapiDirectActive = false;
+#endif
   double lastPresentWallSecs = -1.0;
 
   // isSignalQuitRequested() is a hardcoded `return false` stub on Windows
@@ -1042,7 +1054,36 @@ int main(int argc, char *argv[]) {
             playerUI.adjustVolume(-5.0f);
             break;
           case SDLK_S:
+#ifdef __linux__
+            if (currentFrame.frame &&
+                currentFrame.frame->format == AV_PIX_FMT_VAAPI &&
+                currentFrame.frame->hw_frames_ctx) {
+              AVFrame *cpuSnap = av_frame_alloc();
+              if (cpuSnap &&
+                  av_hwframe_transfer_data(cpuSnap, currentFrame.frame, 0) >= 0) {
+                av_frame_copy_props(cpuSnap, currentFrame.frame);
+                auto res = FrameExporter::saveFrameAsPng(
+                    cpuSnap, controller.getFilename(),
+                    controller.getCurrentTime());
+                if (res.success) {
+                  playerUI.showToast("Screenshot saved: " + res.filepath, false,
+                                     3.5);
+                } else {
+                  playerUI.showToast("Screenshot failed: " + res.errorMessage,
+                                     true, 3.5);
+                }
+              } else {
+                playerUI.showToast(
+                    "Screenshot failed: hardware frame transfer failed", true,
+                    3.5);
+              }
+              if (cpuSnap) {
+                av_frame_free(&cpuSnap);
+              }
+            } else if (currentFrame.frame && currentFrame.frame->data[0]) {
+#else
             if (currentFrame.frame && currentFrame.frame->data[0]) {
+#endif
               auto res = FrameExporter::saveFrameAsPng(
                   currentFrame.frame, controller.getFilename(),
                   controller.getCurrentTime());
@@ -1289,7 +1330,17 @@ int main(int argc, char *argv[]) {
           shouldUpdateTexture = true;
         }
 
-        if (currentFrame.frame && currentFrame.frame->data[0]) {
+#ifdef __linux__
+        const bool curFrameValid =
+            currentFrame.frame &&
+            (currentFrame.frame->data[0] ||
+             (currentFrame.frame->format == AV_PIX_FMT_VAAPI &&
+              currentFrame.frame->hw_frames_ctx));
+#else
+        const bool curFrameValid =
+            currentFrame.frame && currentFrame.frame->data[0];
+#endif
+        if (curFrameValid) {
           bool tryGpuProcessor = false;
 #ifdef _WIN32
           if (d3d11Processor.isReady()) {
@@ -1315,8 +1366,94 @@ int main(int argc, char *argv[]) {
             }
           }
 #endif
+#ifdef __linux__
+          bool vaapiFallbackActive = false;
+          AVFrame *vaapiFallbackFrame = nullptr;
+          if (vaapiProcessor.isReady() &&
+              currentFrame.frame->format == AV_PIX_FMT_VAAPI) {
+            tryGpuProcessor = true;
+          }
+#endif
 
           if (tryGpuProcessor) {
+#ifdef __linux__
+            if (shouldUpdateTexture) {
+              if (controller.getPipelineMetrics().m_profilingEnabled.load(
+                      std::memory_order_relaxed)) {
+                const double benchAvOffsetMs =
+                    (currentFrame.pts - timeNow) * 1000.0;
+                controller.getPipelineMetrics().m_avClockOffsetMs.record(
+                    static_cast<float>(benchAvOffsetMs));
+              }
+              auto now = std::chrono::steady_clock::now();
+              if (controller.getState() == PlayerState::PLAYING) {
+                uint64_t pacingUs =
+                    std::chrono::duration_cast<std::chrono::microseconds>(
+                        now - benchLastPacingTime)
+                        .count();
+                if (pacingUs < 1000000) {
+                  controller.setFramePacingUs(pacingUs);
+                }
+              }
+              benchLastPacingTime = now;
+
+              auto renderStart = std::chrono::steady_clock::now();
+              naikav::video::VaapiRenderParams vp{};
+              vp.hdrTransfer = currentFrame.toneMap.transfer;
+              vp.srcPeakNits = currentFrame.toneMap.srcPeakNits;
+              vp.dstPeakNits = currentFrame.toneMap.dstPeakNits;
+              vp.colorAdjust = currentFrame.toneMap.colorAdjust;
+              if (vaapiProcessor.setFrame(currentFrame.frame, vp)) {
+                if (videoTexture && !videoTextureOwnedByProcessor) {
+                  SDL_DestroyTexture(videoTexture);
+                }
+                videoTexture = nullptr;
+                videoTextureOwnedByProcessor = true;
+                vaapiDirectActive = true;
+                texWidth = currentFrame.width;
+                texHeight = currentFrame.height;
+                texFormat = SDL_PIXELFORMAT_RGBA32;
+                texColorspace = SDL_COLORSPACE_SRGB;
+                videoUpdatedThisIter = true;
+
+                auto renderEnd = std::chrono::steady_clock::now();
+                uint64_t renderUs =
+                    std::chrono::duration_cast<std::chrono::microseconds>(
+                        renderEnd - renderStart)
+                        .count();
+                benchThisUploadUs = renderUs;
+                benchPresentedThisIter = true;
+                controller.setVideoRenderTimeUs(renderUs);
+                if (controller.getPipelineMetrics().m_profilingEnabled.load(
+                        std::memory_order_relaxed)) {
+                  controller.getPipelineMetrics().m_uploadTimeUs.record(
+                      static_cast<float>(renderUs));
+                }
+                if (benchEnabled) {
+                  benchUsedZeroCopy = true;
+                  benchLastOutputPixFmt = vaapiProcessor.cachedIs10Bit()
+                                              ? "vaapi_dmabuf_p010"
+                                              : "vaapi_dmabuf_nv12";
+                }
+                playerUI.registerVideoFrameRendered(currentSecs);
+              } else if (currentFrame.frame->hw_frames_ctx) {
+                // Runtime fallback: DMA-BUF import failed for this frame/format,
+                // so read back to CPU and render via SDL texture instead of
+                // dropping or freezing the video.
+                vaapiFallbackFrame = av_frame_alloc();
+                if (vaapiFallbackFrame &&
+                    av_hwframe_transfer_data(vaapiFallbackFrame,
+                                             currentFrame.frame, 0) >= 0) {
+                  av_frame_copy_props(vaapiFallbackFrame, currentFrame.frame);
+                  vaapiFallbackActive = true;
+                  vaapiDirectActive = false;
+                  vaapiProcessor.clearCachedFrame();
+                } else if (vaapiFallbackFrame) {
+                  av_frame_free(&vaapiFallbackFrame);
+                }
+              }
+            }
+#endif
 #ifdef _WIN32
             if (shouldUpdateTexture) {
               if (controller.getPipelineMetrics().m_profilingEnabled.load(
@@ -1424,23 +1561,38 @@ int main(int argc, char *argv[]) {
               }
             }
 #endif
-          } else {
+          }
+#ifdef __linux__
+          if (!tryGpuProcessor || vaapiFallbackActive) {
+            AVFrame *uploadFrame =
+                vaapiFallbackActive ? vaapiFallbackFrame : currentFrame.frame;
+            if (vaapiFallbackActive && !uploadFrame) {
+              uploadFrame = currentFrame.frame;
+            }
+#else
+          else {
+            AVFrame *uploadFrame = currentFrame.frame;
+#endif
             d3d11DirectActive = false;
 #ifdef _WIN32
             d3d11Processor.clearCachedShaderFrame();
 #endif
+#ifdef __linux__
+            vaapiDirectActive = false;
+            vaapiProcessor.clearCachedFrame();
+#endif
             SDL_PixelFormat targetFormat = SDL_PIXELFORMAT_IYUV;
-            if (currentFrame.frame->format == AV_PIX_FMT_NV12) {
+            if (uploadFrame->format == AV_PIX_FMT_NV12) {
               targetFormat = SDL_PIXELFORMAT_NV12;
-            } else if (currentFrame.frame->format == AV_PIX_FMT_NV21) {
+            } else if (uploadFrame->format == AV_PIX_FMT_NV21) {
               targetFormat = SDL_PIXELFORMAT_NV21;
-            } else if (currentFrame.frame->format == AV_PIX_FMT_P010LE) {
+            } else if (uploadFrame->format == AV_PIX_FMT_P010LE) {
               targetFormat = SDL_PIXELFORMAT_P010;
-            } else if (currentFrame.frame->format == AV_PIX_FMT_RGBA) {
+            } else if (uploadFrame->format == AV_PIX_FMT_RGBA) {
               // Tone mapped / adjusted frame in native GPU RGBA32 format,
               // bypassing SDL3's CPU RGB24->RGBA32 fallback conversion.
               targetFormat = SDL_PIXELFORMAT_RGBA32;
-            } else if (currentFrame.frame->format == AV_PIX_FMT_RGB24) {
+            } else if (uploadFrame->format == AV_PIX_FMT_RGB24) {
               // Tone mapped HDR: the decoder hands over packed RGB rather
               // than YUV, so the frame skips the GPU's YUV conversion
               // entirely instead of being packed back into YUV first.
@@ -1448,13 +1600,13 @@ int main(int argc, char *argv[]) {
             }
             if (benchEnabled) {
               const char *pf = av_get_pix_fmt_name(
-                  static_cast<AVPixelFormat>(currentFrame.frame->format));
+                  static_cast<AVPixelFormat>(uploadFrame->format));
               if (pf) {
                 benchLastOutputPixFmt = pf;
               }
             }
 
-            SDL_Colorspace colorspace = getSDLColorspace(currentFrame.frame);
+            SDL_Colorspace colorspace = getSDLColorspace(uploadFrame);
 
             if (videoTextureOwnedByProcessor) {
               videoTexture = nullptr;
@@ -1527,25 +1679,21 @@ int main(int argc, char *argv[]) {
               // Copy raw plane segments directly to GPU-mapped texture memory
               if (texFormat == SDL_PIXELFORMAT_RGB24 ||
                   texFormat == SDL_PIXELFORMAT_RGBA32) {
-                SDL_UpdateTexture(videoTexture, nullptr,
-                                  currentFrame.frame->data[0],
-                                  currentFrame.frame->linesize[0]);
+                SDL_UpdateTexture(videoTexture, nullptr, uploadFrame->data[0],
+                                  uploadFrame->linesize[0]);
               } else if (texFormat == SDL_PIXELFORMAT_NV12 ||
                          texFormat == SDL_PIXELFORMAT_NV21 ||
                          texFormat == SDL_PIXELFORMAT_P010) {
-                SDL_UpdateNVTexture(videoTexture, nullptr,
-                                    currentFrame.frame->data[0],
-                                    currentFrame.frame->linesize[0],
-                                    currentFrame.frame->data[1],
-                                    currentFrame.frame->linesize[1]);
+                SDL_UpdateNVTexture(videoTexture, nullptr, uploadFrame->data[0],
+                                    uploadFrame->linesize[0],
+                                    uploadFrame->data[1],
+                                    uploadFrame->linesize[1]);
               } else {
-                SDL_UpdateYUVTexture(videoTexture, nullptr,
-                                     currentFrame.frame->data[0],
-                                     currentFrame.frame->linesize[0],
-                                     currentFrame.frame->data[1],
-                                     currentFrame.frame->linesize[1],
-                                     currentFrame.frame->data[2],
-                                     currentFrame.frame->linesize[2]);
+                SDL_UpdateYUVTexture(
+                    videoTexture, nullptr, uploadFrame->data[0],
+                    uploadFrame->linesize[0], uploadFrame->data[1],
+                    uploadFrame->linesize[1], uploadFrame->data[2],
+                    uploadFrame->linesize[2]);
               }
               auto renderEnd = std::chrono::steady_clock::now();
               uint64_t renderUs =
@@ -1564,6 +1712,11 @@ int main(int argc, char *argv[]) {
               playerUI.registerVideoFrameRendered(currentSecs);
             }
           }
+#ifdef __linux__
+          if (vaapiFallbackFrame) {
+            av_frame_free(&vaapiFallbackFrame);
+          }
+#endif
         }
 
         if (benchPresentedThisIter) {
@@ -1608,6 +1761,11 @@ int main(int argc, char *argv[]) {
 #ifdef _WIN32
         d3d11Processor.clearCachedShaderFrame();
 #endif
+#ifdef __linux__
+        vaapiDirectActive = false;
+        vaapiProcessor.clearCachedFrame();
+        vaapiProcessor.clearImageCache();
+#endif
         if (videoTexture) {
           if (!videoTextureOwnedByProcessor) {
             SDL_DestroyTexture(videoTexture);
@@ -1640,6 +1798,10 @@ int main(int argc, char *argv[]) {
 #ifdef _WIN32
       const bool hasDirectGpu =
           d3d11DirectActive && d3d11Processor.hasCachedShaderFrame();
+#elif defined(__linux__)
+      (void)d3d11DirectActive;
+      const bool hasDirectGpu =
+          vaapiDirectActive && vaapiProcessor.hasCachedFrame();
 #else
       (void)rendOutW;
       (void)rendOutH;
@@ -1726,6 +1888,25 @@ int main(int argc, char *argv[]) {
             }
           }
 #endif
+#ifdef __linux__
+          if (hasDirectGpu) {
+            const float scaleX = (winWidth > 0)
+                                     ? (static_cast<float>(rendOutW) /
+                                        static_cast<float>(winWidth))
+                                     : 1.0f;
+            const float scaleY = (winHeight > 0)
+                                     ? (static_cast<float>(rendOutH) /
+                                        static_cast<float>(winHeight))
+                                     : 1.0f;
+            if (vaapiProcessor.drawCached(renderer, dstRect.x * scaleX,
+                                          dstRect.y * scaleY,
+                                          dstRect.w * scaleX,
+                                          dstRect.h * scaleY, rendOutW,
+                                          rendOutH)) {
+              drawnDirectly = true;
+            }
+          }
+#endif
           if (!drawnDirectly && videoTexture) {
             const auto colorSettings = controller.getColorAdjustSettings();
             if (!videoTextureOwnedByProcessor &&
@@ -1792,8 +1973,17 @@ int main(int argc, char *argv[]) {
       {
         const double wallSinceOpenSec =
             std::chrono::duration<double>(presentEnd - benchOpenStart).count();
-        if (!benchFirstFrameSeen && controller.hasVideo() &&
-            currentFrame.frame && currentFrame.frame->data[0]) {
+#ifdef __linux__
+        const bool benchCurValid =
+            currentFrame.frame &&
+            (currentFrame.frame->data[0] ||
+             (currentFrame.frame->format == AV_PIX_FMT_VAAPI &&
+              currentFrame.frame->hw_frames_ctx));
+#else
+        const bool benchCurValid =
+            currentFrame.frame && currentFrame.frame->data[0];
+#endif
+        if (!benchFirstFrameSeen && controller.hasVideo() && benchCurValid) {
           benchFirstFrameSeen = true;
           benchStartupLatencyMs = std::chrono::duration<double, std::milli>(
                                       presentEnd - benchOpenStart)
@@ -1901,8 +2091,7 @@ int main(int argc, char *argv[]) {
                          benchPrevDemuxHead, nullptr, nullptr, 1.0);
           }
 
-          if (controller.hasVideo() && currentFrame.frame &&
-              currentFrame.frame->data[0]) {
+          if (controller.hasVideo() && benchCurValid) {
             uint64_t currentTotal = benchFramesPresentedTotal;
             if (currentTotal > benchLastSampledUploadCounter) {
               benchLastSampledUploadCounter = currentTotal;
@@ -2340,6 +2529,9 @@ int main(int argc, char *argv[]) {
   controller.stop();
 #ifdef _WIN32
   d3d11Processor.shutdown();
+#endif
+#ifdef __linux__
+  vaapiProcessor.shutdown();
 #endif
 
   ImGui_ImplSDLRenderer3_Shutdown();

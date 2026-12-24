@@ -388,11 +388,35 @@ bool VideoDecoder::initHardwareDeviceDecoder(AVCodecID codecId,
         constexpr int kVAProfileVP9Profile2 = 21;
         constexpr int kVAProfileAV1Profile0 = 32;
         constexpr int kVAProfileAV1Profile1 = 33;
+        constexpr int kVASurfaceAttribMaxWidth = 3;
+        constexpr int kVASurfaceAttribMaxHeight = 5;
+
+        struct VaProfileCaps {
+          int profile = 0;
+          int maxWidth = 0;
+          int maxHeight = 0;
+        };
+
+        struct VaGenericValue {
+          int type;
+          union {
+            int32_t i;
+            float f;
+            void *p;
+          } value;
+        };
+        struct VaSurfaceAttrib {
+          int type;
+          uint32_t flags;
+          VaGenericValue value;
+        };
+        static_assert(sizeof(VaSurfaceAttrib) == 24,
+                      "VASurfaceAttrib ABI size mismatch");
 
         static std::mutex s_vaMutex;
         static bool s_vaProbed = false;
         static bool s_vaProbeValid = false;
-        static std::vector<int> s_vaVldProfiles;
+        static std::vector<VaProfileCaps> s_vaVldProfiles;
 
         {
           std::lock_guard<std::mutex> lock(s_vaMutex);
@@ -408,6 +432,9 @@ bool VideoDecoder::initHardwareDeviceDecoder(AVCodecID codecId,
               using QueryProfFn = int (*)(void *, int *, int *);
               using MaxEpFn = int (*)(void *);
               using QueryEpFn = int (*)(void *, int, int *, int *);
+              using CreateCfgFn = int (*)(void *, int, int, void *, int, uint32_t *);
+              using DestroyCfgFn = int (*)(void *, uint32_t);
+              using QuerySurfAttrFn = int (*)(void *, uint32_t, VaSurfaceAttrib *, uint32_t *);
 
               GetDisplayDrmFn fnGetDisplayDRM = nullptr;
               InitFn fnInit = nullptr;
@@ -416,6 +443,9 @@ bool VideoDecoder::initHardwareDeviceDecoder(AVCodecID codecId,
               QueryProfFn fnQueryProf = nullptr;
               MaxEpFn fnMaxEp = nullptr;
               QueryEpFn fnQueryEp = nullptr;
+              CreateCfgFn fnCreateCfg = nullptr;
+              DestroyCfgFn fnDestroyCfg = nullptr;
+              QuerySurfAttrFn fnQuerySurfAttr = nullptr;
               void *sym = nullptr;
               sym = dlsym(libVaDrm, "vaGetDisplayDRM");
               std::memcpy(&fnGetDisplayDRM, &sym, sizeof(sym));
@@ -431,6 +461,12 @@ bool VideoDecoder::initHardwareDeviceDecoder(AVCodecID codecId,
               std::memcpy(&fnMaxEp, &sym, sizeof(sym));
               sym = dlsym(libVa, "vaQueryConfigEntrypoints");
               std::memcpy(&fnQueryEp, &sym, sizeof(sym));
+              sym = dlsym(libVa, "vaCreateConfig");
+              std::memcpy(&fnCreateCfg, &sym, sizeof(sym));
+              sym = dlsym(libVa, "vaDestroyConfig");
+              std::memcpy(&fnDestroyCfg, &sym, sizeof(sym));
+              sym = dlsym(libVa, "vaQuerySurfaceAttributes");
+              std::memcpy(&fnQuerySurfAttr, &sym, sizeof(sym));
 
               if (fnGetDisplayDRM && fnInit && fnTerm && fnMaxProf &&
                   fnQueryProf && fnMaxEp && fnQueryEp) {
@@ -448,10 +484,35 @@ bool VideoDecoder::initHardwareDeviceDecoder(AVCodecID codecId,
                         std::vector<int> eps(static_cast<size_t>(maxE), 0);
                         for (int i = 0; i < numP; ++i) {
                           int numE = 0;
-                          if (fnQueryEp(dpy, profs[static_cast<size_t>(i)], eps.data(), &numE) == 0) {
+                          const int prof = profs[static_cast<size_t>(i)];
+                          if (fnQueryEp(dpy, prof, eps.data(), &numE) == 0) {
                             for (int j = 0; j < numE; ++j) {
                               if (eps[static_cast<size_t>(j)] == kVAEntrypointVLD) {
-                                s_vaVldProfiles.push_back(profs[static_cast<size_t>(i)]);
+                                VaProfileCaps caps{};
+                                caps.profile = prof;
+                                if (fnCreateCfg && fnDestroyCfg && fnQuerySurfAttr) {
+                                  uint32_t cfg = 0;
+                                  if (fnCreateCfg(dpy, prof, kVAEntrypointVLD,
+                                                  nullptr, 0, &cfg) == 0) {
+                                    uint32_t numAttrs = 0;
+                                    fnQuerySurfAttr(dpy, cfg, nullptr, &numAttrs);
+                                    if (numAttrs > 0 && numAttrs < 128) {
+                                      std::vector<VaSurfaceAttrib> attrs(numAttrs);
+                                      if (fnQuerySurfAttr(dpy, cfg, attrs.data(),
+                                                          &numAttrs) == 0) {
+                                        for (uint32_t a = 0; a < numAttrs; ++a) {
+                                          if (attrs[a].type == kVASurfaceAttribMaxWidth) {
+                                            caps.maxWidth = attrs[a].value.value.i;
+                                          } else if (attrs[a].type == kVASurfaceAttribMaxHeight) {
+                                            caps.maxHeight = attrs[a].value.value.i;
+                                          }
+                                        }
+                                      }
+                                    }
+                                    fnDestroyCfg(dpy, cfg);
+                                  }
+                                }
+                                s_vaVldProfiles.push_back(caps);
                                 break;
                               }
                             }
@@ -481,9 +542,20 @@ bool VideoDecoder::initHardwareDeviceDecoder(AVCodecID codecId,
                        ? m_codecParams->bits_per_raw_sample
                        : 8);
         const bool is10Bit = (bitDepth > 8);
+        const int vidW = m_codecParams->width;
+        const int vidH = m_codecParams->height;
         auto has = [&](int p) {
-          return std::find(s_vaVldProfiles.begin(), s_vaVldProfiles.end(), p) !=
-                 s_vaVldProfiles.end();
+          for (const auto &c : s_vaVldProfiles) {
+            if (c.profile != p) {
+              continue;
+            }
+            if ((c.maxWidth > 0 && vidW > c.maxWidth) ||
+                (c.maxHeight > 0 && vidH > c.maxHeight)) {
+              return false;
+            }
+            return true;
+          }
+          return false;
         };
 
         if (codecId == AV_CODEC_ID_H264) {
@@ -1906,6 +1978,32 @@ bool VideoDecoder::convertFrame(ResolutionOption option,
   if (m_gpuZeroCopyEnabled &&
       m_decodedFrame->format == AV_PIX_FMT_D3D11 &&
       m_decodedFrame->data[0]) {
+    av_frame_unref(m_yuvFrame);
+    if (av_frame_ref(m_yuvFrame, m_decodedFrame) < 0) {
+      return false;
+    }
+    m_allocatedWidth = m_decodedFrame->width;
+    m_allocatedHeight = m_decodedFrame->height;
+    m_allocatedFormat = static_cast<AVPixelFormat>(m_decodedFrame->format);
+    m_allocatedTargetWidth = targetW;
+    m_allocatedTargetHeight = targetH;
+    m_lastFrameToneMapped = wantsToneMap;
+    m_lastFrameColorAdjusted = !colorAdjust.isNeutral();
+    m_adaptiveScale.reset();
+    av_frame_unref(m_decodedFrame);
+    return true;
+  }
+#endif
+#ifdef __linux__
+  // GPU-resident zero-copy path for VA-API hardware frames: skip
+  // av_hwframe_transfer_data() completely and keep the VASurface in VRAM for
+  // VaapiEglProcessor to import via DRM_PRIME / EGL_LINUX_DMA_BUF_EXT.
+  // Note: Intel iHD uses sequential 0-based VASurfaceIDs, so data[3] may be 0
+  // (nullptr) for a valid surface; check hw_frames_ctx and != 0xFFFFFFFFu.
+  if (m_gpuZeroCopyEnabled &&
+      m_decodedFrame->format == AV_PIX_FMT_VAAPI &&
+      m_decodedFrame->hw_frames_ctx &&
+      reinterpret_cast<uintptr_t>(m_decodedFrame->data[3]) != 0xFFFFFFFFu) {
     av_frame_unref(m_yuvFrame);
     if (av_frame_ref(m_yuvFrame, m_decodedFrame) < 0) {
       return false;
